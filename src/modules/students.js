@@ -18,6 +18,7 @@ const studentSchema = z.object({
   father_name:z.string().max(160).nullable().optional(),father_contact:z.string().max(30).nullable().optional(),permanent_address:z.string().max(2000).nullable().optional(),
   class_10_yop:maybeYear,class_10_percentage:maybePercent,class_12_yop:maybeYear,class_12_percentage:maybePercent,
   graduation_course:z.string().max(160).nullable().optional(),graduation_percentage:maybePercent,home_town:z.string().max(160).nullable().optional(),
+  active_backlogs:z.number().int().min(0).nullable().optional(),historical_backlogs:z.number().int().min(0).nullable().optional(),
   internship_organization:z.string().max(200).nullable().optional(),resume_url:z.union([z.url(),z.literal(''),z.null()]).optional(),
   eligibility_status:z.enum(['eligible','ineligible','pending']).optional(),placement_status:z.enum(['unplaced','placed','internship','opted_out','placed_joined','placed_not_joined','placed_left','not_placed','withdrawn','debarred']).optional(),
 });
@@ -82,6 +83,7 @@ students.patch('/archive',requirePermission('students:write'),async(req,res,next
 });
 
 students.post('/import',requireAdmin,async(req,res,next)=>{
+  if(!configured)return res.status(503).json({error:{code:'SERVICE_NOT_CONFIGURED',message:'Database connection is not configured.'}});
   const parsed=z.object({rows:z.array(studentSchema).min(1).max(500)}).safeParse(req.body);
   if(!parsed.success)return res.status(422).json({error:{code:'VALIDATION_ERROR',message:'Import must contain 1 to 500 valid student rows.',details:parsed.error.issues.slice(0,30).map(issue=>({row:Number(issue.path[1])+2,field:issue.path.slice(2).join('.'),message:issue.message}))}});
   const rows=parsed.data.rows.map(row=>Object.fromEntries(Object.entries(row).filter(([,value])=>value!==''&&value!==undefined)));
@@ -92,7 +94,16 @@ students.post('/import',requireAdmin,async(req,res,next)=>{
     seenScholar.add(row.scholar_number);if(email)seenEmail.add(email);
   }
   const {data,error}=await supabase.from('students').insert(rows).select('id');
-  if(error){if(error.code==='23505')return res.status(409).json({error:{code:'DUPLICATE_STUDENT',message:'One or more scholar numbers or emails already exist.'}});return next(Object.assign(new Error('Student import failed'),{status:400,code:'IMPORT_FAILED'}));}
+  if(error){
+    if(error.code==='23505')return res.status(409).json({error:{code:'DUPLICATE_STUDENT',message:'One or more scholar numbers or emails already exist.'}});
+    if(error.code==='23503')return res.status(422).json({error:{code:'INVALID_REFERENCE',message:'One or more course IDs do not exist. Check the course_id values and retry.'}});
+    if(error.code==='23514')return res.status(422).json({error:{code:'STUDENT_CONSTRAINT_VIOLATION',message:'One or more student values violate a database rule. Check batch years, percentages, CGPA, and status values.'}});
+    if(['22P02','22007','22008'].includes(error.code))return res.status(422).json({error:{code:'INVALID_STUDENT_VALUE',message:'A student value has an invalid number, date, or format. Review the CSV values and retry.'}});
+    if(error.code==='22001')return res.status(422).json({error:{code:'STUDENT_VALUE_TOO_LONG',message:'A student value exceeds the maximum length allowed by the database.'}});
+    if(error.code==='42703'||error.code==='PGRST204')return res.status(503).json({error:{code:'DATABASE_SCHEMA_OUTDATED',message:'The database is missing student import fields. Apply the latest server migrations, then retry.'}});
+    console.error(JSON.stringify({level:'error',message:'Student bulk import database failure',path:req.path,requestId:req.id,databaseCode:error.code||null,databaseMessage:error.message||null,databaseDetails:error.details||null}));
+    return next(Object.assign(new Error('Student import failed due to a database error.'),{status:500,code:'IMPORT_FAILED'}));
+  }
   await supabase.from('audit_logs').insert({actor_id:req.user.id,action:'student.imported',entity_type:'student',metadata:{count:data?.length||0}});
   res.status(201).json({data:{imported:data?.length||0}});
 });

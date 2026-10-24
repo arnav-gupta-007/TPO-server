@@ -6,20 +6,140 @@ import { requirePermission } from '../middleware/auth.js';
 export const recruitment = Router();
 const canRead = requirePermission('recruitment:read');
 const canWrite = requirePermission('recruitment:write');
+const canManageDrives = requirePermission('drives:write');
 const processSchema = z.object({ organization_id: z.uuid(), name: z.string().trim().min(2).max(160), status: z.enum(['planning','active','completed','cancelled']).default('planning') });
 const roundSchema = z.object({ name: z.string().trim().min(2).max(120), round_type: z.enum(['aptitude','technical','hr','group_discussion','other']).default('other'), scheduled_at: z.iso.datetime().nullable().optional() });
 const roundPatchSchema = z.object({ name: z.string().trim().min(2).max(120).optional(), round_type: z.enum(['aptitude','technical','hr','group_discussion','other']).optional(), scheduled_at: z.iso.datetime().nullable().optional() }).refine(value=>Object.keys(value).length>0);
 const configuredOr503=(req,res)=>!configured?res.status(503).json({error:{code:'SERVICE_NOT_CONFIGURED',message:'Database connection is not configured.'}}):null;
 const fail=(message,code='QUERY_FAILED')=>Object.assign(new Error(message),{status:400,code});
 
+const driveIdSchema=z.uuid();
+const windowSchema=z.object({registration_opens_at:z.iso.datetime().nullable().optional(),registration_closes_at:z.iso.datetime(),reason:z.string().trim().min(5).max(1000)});
+
+// Drive registration is deliberately handled here (and by the database RPC) rather than by
+// the campus-drives listing UI. Client supplied time, eligibility, and placement claims are ignored.
+recruitment.get('/drives/:driveId/registrations',canRead,async(req,res,next)=>{
+  if(configuredOr503(req,res))return;
+  const id=driveIdSchema.safeParse(req.params.driveId);if(!id.success)return res.status(422).json({error:{code:'INVALID_ID',message:'Drive ID is invalid.'}});
+  const {data,error}=await supabase.from('drive_registrations').select('id,drive_id,student_id,registration_status,registered_at,students(id,full_name,scholar_number,email,batch,cgpa,placement_status,courses(name))').eq('drive_id',id.data).order('registered_at',{ascending:false}).limit(5000);
+  if(error)return next(fail('Could not load drive registrations'));
+  res.json({data:data||[]});
+});
+
+recruitment.get('/drives/:driveId/activity',canRead,async(req,res,next)=>{
+  if(configuredOr503(req,res))return;
+  const id=driveIdSchema.safeParse(req.params.driveId);if(!id.success)return res.status(422).json({error:{code:'INVALID_ID',message:'Drive ID is invalid.'}});
+  const {data,error}=await supabase.from('audit_logs').select('id,action,entity_type,entity_id,metadata,created_at,profiles:actor_id(full_name)').eq('entity_type','campus_drive').eq('entity_id',id.data).order('created_at',{ascending:false}).limit(100);
+  if(error)return next(fail('Could not load drive activity'));res.json({data:data||[]});
+});
+
+recruitment.post('/drives/:driveId/process',canManageDrives,async(req,res,next)=>{
+  if(configuredOr503(req,res))return;
+  const id=driveIdSchema.safeParse(req.params.driveId);if(!id.success)return res.status(422).json({error:{code:'INVALID_ID',message:'Drive ID is invalid.'}});
+  const {data,error}=await supabase.rpc('create_drive_recruitment_process',{p_drive_id:id.data,p_actor_id:req.user.id});
+  if(error)return next(fail(error.message||'Could not create a recruitment process for this drive','PROCESS_CREATE_FAILED'));
+  res.status(201).json({data});
+});
+
+recruitment.patch('/drives/:driveId/registration-window',canManageDrives,async(req,res,next)=>{
+  if(configuredOr503(req,res))return;
+  const id=driveIdSchema.safeParse(req.params.driveId),body=windowSchema.safeParse(req.body);
+  if(!id.success||!body.success)return res.status(422).json({error:{code:'VALIDATION_ERROR',message:'Provide a closing time and a reason of at least five characters.'}});
+  const opens=body.data.registration_opens_at??null;
+  if(opens&&new Date(opens)>=new Date(body.data.registration_closes_at))return res.status(422).json({error:{code:'INVALID_WINDOW',message:'The opening time must be before the closing time.'}});
+  const {data,error}=await supabase.rpc('update_drive_registration_window',{p_drive_id:id.data,p_opens_at:opens,p_update_opens:body.data.registration_opens_at!==undefined,p_closes_at:body.data.registration_closes_at,p_actor_id:req.user.id,p_reason:body.data.reason});
+  if(error)return next(fail(error.message||'Could not update registration window','UPDATE_FAILED'));
+  res.json({data});
+});
+
+recruitment.post('/drives/:driveId/late-registration',canManageDrives,async(req,res,next)=>{
+  if(configuredOr503(req,res))return;
+  const id=driveIdSchema.safeParse(req.params.driveId),body=z.object({student_id:z.uuid(),reason:z.string().trim().min(5).max(1000)}).safeParse(req.body);
+  if(!id.success||!body.success)return res.status(422).json({error:{code:'VALIDATION_ERROR',message:'Choose a student and provide a reason.'}});
+  const {data,error}=await supabase.rpc('register_late_for_campus_drive',{p_drive_id:id.data,p_student_id:body.data.student_id,p_actor_id:req.user.id,p_reason:body.data.reason});
+  if(error){const duplicate=error.code==='23505';return res.status(duplicate?409:422).json({error:{code:duplicate?'ALREADY_REGISTERED':'REGISTRATION_REJECTED',message:error.message||'Could not register student'}});}
+  res.status(201).json({data});
+});
+
+recruitment.post('/drives/:driveId/register',canManageDrives,async(req,res,next)=>{
+  if(configuredOr503(req,res))return;
+  const id=driveIdSchema.safeParse(req.params.driveId),body=z.object({student_id:z.uuid()}).safeParse(req.body);
+  if(!id.success||!body.success)return res.status(422).json({error:{code:'VALIDATION_ERROR',message:'Choose a valid student.'}});
+  const {data,error}=await supabase.rpc('register_for_campus_drive',{p_drive_id:id.data,p_student_id:body.data.student_id});
+  if(error){const duplicate=error.code==='23505';return res.status(duplicate?409:422).json({error:{code:duplicate?'ALREADY_REGISTERED':'REGISTRATION_REJECTED',message:error.message||'Registration could not be completed.'}});}
+  res.status(201).json({data});
+});
+
+const eligibilitySchema=z.object({course_ids:z.array(z.uuid()).max(200).default([]),batches:z.array(z.number().int().min(1950).max(2100)).max(50).default([]),specializations:z.array(z.string().trim().min(1).max(120)).max(300).default([]),min_cgpa:z.number().min(0).max(10).nullable().optional(),max_cgpa:z.number().min(0).max(10).nullable().optional(),min_class_10_percentage:z.number().min(0).max(100).nullable().optional(),min_class_12_percentage:z.number().min(0).max(100).nullable().optional(),min_graduation_percentage:z.number().min(0).max(100).nullable().optional(),max_active_backlogs:z.number().int().min(0).nullable().optional(),max_historical_backlogs:z.number().int().min(0).nullable().optional(),allowed_placement_statuses:z.array(z.enum(['unplaced','placed','internship','opted_out','debarred'])).min(1).default(['unplaced']),exclude_students_with_offers:z.boolean().default(false),manual_overrides:z.array(z.object({student_id:z.uuid(),status:z.enum(['eligible','excluded']),reason:z.string().trim().min(5).max(1000)})).max(1000).default([])});
+recruitment.get('/drives/:driveId/eligibility/saved',canRead,async(req,res,next)=>{
+  if(configuredOr503(req,res))return;
+  const id=driveIdSchema.safeParse(req.params.driveId);
+  if(!id.success)return res.status(422).json({error:{code:'INVALID_ID',message:'Drive ID is invalid.'}});
+  const {data,error}=await supabase.from('drive_eligible_students')
+    .select('student_id,status,eligibility_source,override_reason,decided_at,students(id,full_name,scholar_number,email,batch,courses(name))')
+    .eq('drive_id',id.data).eq('status','eligible').limit(5000);
+  if(error)return next(fail('Could not load the saved eligible students'));
+  res.json({data:data||[]});
+});
+recruitment.get('/drives/:driveId/eligibility/rules',canRead,async(req,res,next)=>{
+  if(configuredOr503(req,res))return;
+  const id=driveIdSchema.safeParse(req.params.driveId);
+  if(!id.success)return res.status(422).json({error:{code:'INVALID_ID',message:'Drive ID is invalid.'}});
+  const [rule,courses,batches,specializations,overrides]=await Promise.all([
+    supabase.from('drive_eligibility_rules').select('min_cgpa,max_cgpa,min_class_10_percentage,min_class_12_percentage,min_graduation_percentage,max_active_backlogs,max_historical_backlogs,allowed_placement_statuses,exclude_students_with_offers').eq('drive_id',id.data).maybeSingle(),
+    supabase.from('drive_course_eligibility').select('course_id').eq('drive_id',id.data),
+    supabase.from('drive_batch_eligibility').select('batch').eq('drive_id',id.data),
+    supabase.from('drive_specialization_eligibility').select('specialization').eq('drive_id',id.data),
+    supabase.from('drive_eligible_students').select('student_id,eligibility_source,override_reason').eq('drive_id',id.data).in('eligibility_source',['manual_include','manual_exclude']),
+  ]);
+  if([rule,courses,batches,specializations,overrides].some(result=>result.error))return next(fail('Could not load the saved eligibility rules'));
+  const saved=rule.data||{};
+  res.json({data:{...saved,course_ids:(courses.data||[]).map(row=>row.course_id),batches:(batches.data||[]).map(row=>Number(row.batch)),specializations:(specializations.data||[]).map(row=>row.specialization),manual_overrides:(overrides.data||[]).map(row=>({student_id:row.student_id,status:row.eligibility_source==='manual_include'?'eligible':'excluded',reason:row.override_reason||'Previously saved manual override'})),allowed_placement_statuses:saved.allowed_placement_statuses||['unplaced'],exclude_students_with_offers:saved.exclude_students_with_offers??false}});
+});
+async function calculateEligibility(driveId,rules){
+  const [students,existing,offers]=await Promise.all([
+    supabase.from('students').select('id,full_name,scholar_number,email,batch,course_id,specialization,cgpa,class_10_percentage,class_12_percentage,graduation_percentage,active_backlogs,historical_backlogs,placement_status,barred_from_drives,archived_at,courses(name)').order('full_name').limit(10000),
+    supabase.from('drive_eligible_students').select('student_id,status,eligibility_source,override_reason').eq('drive_id',driveId),
+    supabase.from('offers').select('student_id').in('status',['pending','accepted']),
+  ]);
+  if([students,existing,offers].some(x=>x.error))throw fail('Could not calculate drive eligibility');
+  const courseSet=new Set(rules.course_ids||[]),batchSet=new Set((rules.batches||[]).map(Number)),specSet=new Set(rules.specializations||[]),overrideMap=new Map((existing.data||[]).filter(x=>['manual_include','manual_exclude'].includes(x.eligibility_source)).map(x=>[x.student_id,x]));
+  const offerStudents=new Set((offers.data||[]).map(x=>x.student_id));const rows=(students.data||[]).map(s=>{const reasons=[];if(s.archived_at)reasons.push('Archived student');if(s.barred_from_drives)reasons.push('Barred from drives');if(!rules.allowed_placement_statuses.includes(s.placement_status))reasons.push(`Placement status: ${s.placement_status||'unknown'}`);if(rules.exclude_students_with_offers&&offerStudents.has(s.id))reasons.push('Has a pending or accepted offer');if(courseSet.size&&!courseSet.has(s.course_id))reasons.push('Course is not selected');if(batchSet.size&&!batchSet.has(Number(s.batch)))reasons.push('Graduation batch is not selected');if(specSet.size&&!specSet.has(s.specialization))reasons.push('Specialization is not selected');
+    const checks=[['cgpa',rules.min_cgpa,'min','CGPA'],['cgpa',rules.max_cgpa,'max','CGPA'],['class_10_percentage',rules.min_class_10_percentage,'min','Class 10 percentage'],['class_12_percentage',rules.min_class_12_percentage,'min','Class 12 percentage'],['graduation_percentage',rules.min_graduation_percentage,'min','Graduation percentage'],['active_backlogs',rules.max_active_backlogs,'max','Active backlogs'],['historical_backlogs',rules.max_historical_backlogs,'max','Historical backlogs']];for(const [field,limit,kind,label]of checks){if(limit==null)continue;const value=s[field];if(value==null)reasons.push(`${label} unknown`);else if(kind==='min'&&Number(value)<limit||kind==='max'&&Number(value)>limit)reasons.push(`${label} does not meet limit`);}
+    const override=overrideMap.get(s.id);let eligible=reasons.length===0;if(override?.eligibility_source==='manual_include')eligible=true;if(override?.eligibility_source==='manual_exclude')eligible=false;if(s.archived_at||s.barred_from_drives)eligible=false;return {...s,eligible,reasons,override};});
+  return rows;
+}
+
+recruitment.post('/drives/:driveId/eligibility/preview',canManageDrives,async(req,res,next)=>{
+  if(configuredOr503(req,res))return;
+  const id=driveIdSchema.safeParse(req.params.driveId),body=eligibilitySchema.safeParse(req.body);if(!id.success||!body.success)return res.status(422).json({error:{code:'VALIDATION_ERROR',message:'Review the eligibility criteria.'}});
+  try{const rows=await calculateEligibility(id.data,body.data),overrides=new Map(body.data.manual_overrides.map(x=>[x.student_id,x]));for(const row of rows){const override=overrides.get(row.id);if(override){row.eligible=override.status==='eligible'&&!row.archived_at&&!row.barred_from_drives;row.override={eligibility_source:override.status==='eligible'?'manual_include':'manual_exclude',override_reason:override.reason};}}res.json({data:{total:rows.length,eligible:rows.filter(x=>x.eligible).length,items:rows}});}catch(e){next(e);}
+});
+
+recruitment.put('/drives/:driveId/eligibility',canManageDrives,async(req,res,next)=>{
+  if(configuredOr503(req,res))return;
+  const id=driveIdSchema.safeParse(req.params.driveId),body=eligibilitySchema.safeParse(req.body);if(!id.success||!body.success)return res.status(422).json({error:{code:'VALIDATION_ERROR',message:'Review the eligibility criteria.'}});
+  try{const rows=await calculateEligibility(id.data,body.data),criteria=body.data;const rule={min_cgpa:criteria.min_cgpa??null,max_cgpa:criteria.max_cgpa??null,min_class_10_percentage:criteria.min_class_10_percentage??null,min_class_12_percentage:criteria.min_class_12_percentage??null,min_graduation_percentage:criteria.min_graduation_percentage??null,max_active_backlogs:criteria.max_active_backlogs??null,max_historical_backlogs:criteria.max_historical_backlogs??null,allowed_placement_statuses:criteria.allowed_placement_statuses,exclude_students_with_offers:criteria.exclude_students_with_offers,course_ids:criteria.course_ids,batches:criteria.batches,specializations:criteria.specializations};
+    const overrides=new Map(criteria.manual_overrides.map(row=>[row.student_id,row]));const decisions=rows.map(row=>{const override=overrides.get(row.id);const eligible=override?override.status==='eligible'&&!row.archived_at&&!row.barred_from_drives:row.eligible;return {student_id:row.id,status:eligible?'eligible':'excluded',eligibility_source:override?(override.status==='eligible'?'manual_include':'manual_exclude'):'calculated',override_reason:override?.reason||null,decision_reasons:override?[{reason:override.reason}]:row.reasons,rules_snapshot:rule};});
+    const {data,error}=await supabase.rpc('save_drive_eligibility',{p_drive_id:id.data,p_rules:rule,p_course_ids:criteria.course_ids,p_batches:criteria.batches,p_specializations:criteria.specializations,p_decisions:decisions,p_actor_id:req.user.id});
+    if(error)return next(fail(error.message||'Could not save the confirmed eligible list','ELIGIBILITY_SAVE_FAILED'));
+    res.json({data});
+  }catch(e){next(e);}
+});
+
 recruitment.get('/options',canRead,async(req,res,next)=>{
   if(configuredOr503(req,res))return;
-  const [organizations,students]=await Promise.all([
+  const [organizations,initialStudents]=await Promise.all([
     supabase.from('organizations').select('id,name').is('archived_at',null).order('name'),
-    supabase.from('students').select('id,full_name,scholar_number,email,batch,courses(name)').is('archived_at',null).order('full_name').limit(2000),
+    supabase.from('students').select('id,full_name,scholar_number,email,batch,course_id,specialization,cgpa,class_10_percentage,class_12_percentage,graduation_percentage,active_backlogs,historical_backlogs,placement_status,barred_from_drives,courses(name)').is('archived_at',null).order('full_name').limit(2000),
   ]);
+  let students=initialStudents,eligibilitySchemaReady=true;
+  if(students.error&&/active_backlogs|historical_backlogs|column.*(does not exist|schema cache)/i.test(students.error.message||'')){
+    eligibilitySchemaReady=false;
+    students=await supabase.from('students').select('id,full_name,scholar_number,email,batch,course_id,specialization,cgpa,class_10_percentage,class_12_percentage,graduation_percentage,placement_status,barred_from_drives,courses(name)').is('archived_at',null).order('full_name').limit(2000);
+  }
   if(organizations.error||students.error)return next(fail('Recruitment options query failed'));
-  res.json({data:{organizations:organizations.data||[],students:students.data||[]}});
+  res.json({data:{organizations:organizations.data||[],students:students.data||[],eligibility_schema_ready:eligibilitySchemaReady}});
 });
 
 recruitment.get('/',canRead,async(req,res,next)=>{
@@ -75,9 +195,24 @@ recruitment.get('/rounds/:roundId/students',canRead,async(req,res,next)=>{
   if(configuredOr503(req,res))return;
   const id=z.uuid().safeParse(req.params.roundId);
   if(!id.success)return res.status(422).json({error:{code:'INVALID_ID',message:'Interview round ID is invalid.'}});
+  const {data:round}=await supabase.from('recruitment_rounds').select('process_id,round_order').eq('id',id.data).maybeSingle();
+  const {data:drive}=round?await supabase.from('campus_drives').select('id').eq('process_id',round.process_id).maybeSingle():{data:null};
+  let candidateIds=null;
+  if(drive){const {data:regs,error:regError}=await supabase.from('drive_registrations').select('student_id').eq('drive_id',drive.id).eq('registration_status','registered');if(regError)return next(fail('Could not load registered round participants'));candidateIds=(regs||[]).map(x=>x.student_id);}
+  if(round?.round_order>1){
+    const {data:previous,error:previousError}=await supabase.from('recruitment_rounds').select('id').eq('process_id',round.process_id).eq('round_order',round.round_order-1).maybeSingle();
+    if(previousError)return next(fail('Could not load the previous recruitment round'));
+    if(!previous){candidateIds=[];}
+    else{
+      const {data:passed,error:passedError}=await supabase.from('recruitment_progress').select('student_id').eq('round_id',previous.id).eq('result_status','passed');
+      if(passedError)return next(fail('Could not load students who passed the previous round'));
+      const passedIds=(passed||[]).map(row=>row.student_id);
+      candidateIds=candidateIds===null?passedIds:candidateIds.filter(studentId=>passedIds.includes(studentId));
+    }
+  }
   const [students,progress]=await Promise.all([
-    supabase.from('students').select('id,full_name,scholar_number,email,batch,courses(name)').is('archived_at',null).order('full_name').limit(2000),
-    supabase.from('recruitment_progress').select('student_id,status,notes,updated_at').eq('round_id',id.data),
+    (()=>{let q=supabase.from('students').select('id,full_name,scholar_number,email,batch,courses(name)').is('archived_at',null).order('full_name').limit(2000);if(candidateIds!==null)q=candidateIds.length?q.in('id',candidateIds):q.eq('id','00000000-0000-0000-0000-000000000000');return q;})(),
+    supabase.from('recruitment_progress').select('student_id,status,attendance_status,result_status,notes,evaluator_feedback,score,updated_at').eq('round_id',id.data),
   ]);
   if(students.error||progress.error)return next(fail('Could not load round candidates'));
   const byStudent=new Map((progress.data||[]).map(row=>[row.student_id,row]));
@@ -88,9 +223,18 @@ recruitment.get('/rounds/:roundId/students',canRead,async(req,res,next)=>{
 
 recruitment.put('/rounds/:roundId/students/:studentId',canWrite,async(req,res,next)=>{
   if(configuredOr503(req,res))return;
-  const roundId=z.uuid().safeParse(req.params.roundId),studentId=z.uuid().safeParse(req.params.studentId),body=z.object({status:z.enum(['pending','selected','rejected','withdrawn']),notes:z.string().max(2000).optional().default('')}).safeParse(req.body);
-  if(!roundId.success||!studentId.success||!body.success)return res.status(422).json({error:{code:'VALIDATION_ERROR',message:'Choose a valid candidate status.'}});
-  const {data,error}=await supabase.from('recruitment_progress').upsert({round_id:roundId.data,student_id:studentId.data,...body.data,updated_by:req.user.id},{onConflict:'round_id,student_id'}).select().single();
-  if(error)return next(fail('Could not save candidate progress','UPDATE_FAILED'));
+  const roundId=z.uuid().safeParse(req.params.roundId),studentId=z.uuid().safeParse(req.params.studentId),body=z.object({status:z.enum(['pending','selected','rejected','withdrawn']).optional(),attendance_status:z.enum(['pending','present','absent','excused']).optional(),result_status:z.enum(['pending','passed','failed','on_hold','withdrawn']).optional(),notes:z.string().max(2000).optional().default(''),evaluator_feedback:z.string().max(4000).optional(),score:z.number().min(0).max(1000).nullable().optional(),reason:z.string().trim().min(5).max(1000).optional()}).refine(value=>Boolean(value.status||value.attendance_status||value.result_status||value.notes||value.evaluator_feedback!==undefined||value.score!==undefined)).safeParse(req.body);
+  if(!roundId.success||!studentId.success||!body.success)return res.status(422).json({error:{code:'VALIDATION_ERROR',message:'Choose valid attendance or round result values.'}});
+  const {data:prior}=await supabase.from('recruitment_progress').select('attendance_status,result_status').eq('round_id',roundId.data).eq('student_id',studentId.data).maybeSingle();
+  const nextResult=body.data.result_status||(body.data.status?({selected:'passed',rejected:'failed',withdrawn:'withdrawn',pending:'pending'}[body.data.status]):undefined);
+  if(nextResult&&['passed','failed','withdrawn'].includes(nextResult)){
+    const {data:round}=await supabase.from('recruitment_rounds').select('process_id,round_order').eq('id',roundId.data).maybeSingle();
+    if(round?.round_order>1){const {data:previous}=await supabase.from('recruitment_rounds').select('id').eq('process_id',round.process_id).eq('round_order',round.round_order-1).maybeSingle();if(previous){const {data:progress}=await supabase.from('recruitment_progress').select('result_status').eq('round_id',previous.id).eq('student_id',studentId.data).maybeSingle();if(progress?.result_status!=='passed')return res.status(409).json({error:{code:'ROUND_PROGRESSION_BLOCKED',message:'Only students who passed the previous round can be evaluated in this round.'}});}}
+  }
+  const record={round_id:roundId.data,student_id:studentId.data,...(body.data.status?{status:body.data.status}:{}),...(body.data.attendance_status?{attendance_status:body.data.attendance_status,attendance_marked_by:req.user.id,attendance_marked_at:new Date().toISOString()}:{}),...(nextResult?{result_status:nextResult,evaluated_by:req.user.id,decided_at:new Date().toISOString(),decision_reason:body.data.reason||null}:{}),...(body.data.notes!==undefined?{notes:body.data.notes}:{}),...(body.data.evaluator_feedback!==undefined?{evaluator_feedback:body.data.evaluator_feedback}:{}),...(body.data.score!==undefined?{score:body.data.score}:{}),updated_by:req.user.id};
+  const {data,error}=await supabase.from('recruitment_progress').upsert(record,{onConflict:'round_id,student_id'}).select().single();
+  if(error)return next(fail('Could not save round attendance or result','UPDATE_FAILED'));
+  if(prior&&body.data.attendance_status&&body.data.attendance_status!==prior.attendance_status)await supabase.from('audit_logs').insert({actor_id:req.user.id,action:'recruitment.attendance_corrected',entity_type:'recruitment_progress',entity_id:data.id,metadata:{round_id:roundId.data,student_id:studentId.data,previous:prior.attendance_status,next:body.data.attendance_status,reason:body.data.reason}});
+  if(nextResult&&prior?.result_status!==nextResult)await supabase.from('audit_logs').insert({actor_id:req.user.id,action:'recruitment.round_result_updated',entity_type:'recruitment_progress',entity_id:data.id,metadata:{round_id:roundId.data,student_id:studentId.data,previous:prior?.result_status||'pending',next:nextResult,reason:body.data.reason||null}});
   res.json({data});
 });

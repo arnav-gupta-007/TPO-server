@@ -6,11 +6,16 @@ import { requirePermission, requireAdmin } from '../middleware/auth.js';
 export const organizations=Router();
 const read=requirePermission('organizations:read'),write=requirePermission('organizations:write');
 const schema=z.object({
-  name:z.string().trim().min(1).max(180),purpose:z.string().trim().min(1).max(2000),
+  name:z.string().trim().min(1).max(180),purpose:z.string().trim().max(2000).nullable().optional(),
   contact_name:z.string().max(160).nullable().optional(),contact_phone:z.string().max(30).nullable().optional(),contact_email:z.union([z.email(),z.literal(''),z.null()]).optional(),
   placement_type:z.enum(['full_time_placement']).default('full_time_placement'),status:z.enum(['active','on_hold','closed']).default('active'),
   package_offered:z.number().min(0).nullable().optional(),package_unit:z.enum(['lpa','inr']).default('lpa'),package_details:z.string().max(1000).nullable().optional(),notes:z.string().max(3000).nullable().optional(),
   eligible_batches:z.array(z.number().int().min(1950).max(2100)).max(20).default([]),eligible_course_ids:z.array(z.uuid()).max(200).default([]),eligible_course_groups:z.array(z.enum(['PG','UG'])).max(2).default([]),eligible_specializations:z.array(z.string().trim().min(1).max(120)).max(100).default([]),scholar_numbers:z.array(z.string().trim().min(1).max(80)).max(2000).default([]),
+});
+const organizationImportSchema=z.object({
+  name:z.string().trim().min(1).max(180),
+  contact_name:z.string().max(160).optional(),contact_phone:z.string().max(30).optional(),contact_email:z.union([z.email(),z.literal(''),z.null()]).optional(),
+  status:z.enum(['active','on_hold','closed']).default('active'),notes:z.string().max(3000).optional(),
 });
 const fail=(message,code='QUERY_FAILED')=>Object.assign(new Error(message),{status:400,code});
 const unavailable=(res)=>res.status(503).json({error:{code:'SERVICE_NOT_CONFIGURED',message:'Database connection is not configured.'}});
@@ -73,7 +78,7 @@ async function save(req,res,next,id=null){
     const {ids,unknown}=await resolveStudents(body.scholar_numbers);
     if(unknown.length)return res.status(422).json({error:{code:'UNKNOWN_SCHOLAR_NUMBERS',message:`These scholar numbers were not found: ${unknown.slice(0,20).join(', ')}${unknown.length>20?'…':''}`,unknown}});
     const highest=body.package_offered==null?null:body.package_unit==='inr'?body.package_offered/100000:body.package_offered;
-    const organization={name:body.name,purpose:body.purpose,contact_name:body.contact_name||null,contact_phone:body.contact_phone||null,contact_email:body.contact_email||null,placement_type:body.placement_type,status:body.status,highest_package_lpa:highest,package_details:body.package_details||null,notes:body.notes||null};
+    const organization={name:body.name,purpose:body.purpose||null,contact_name:body.contact_name||null,contact_phone:body.contact_phone||null,contact_email:body.contact_email||null,placement_type:body.placement_type,status:body.status,highest_package_lpa:highest,package_details:body.package_details||null,notes:body.notes||null};
     const {data,error}=await supabase.rpc('save_organization_record',{p_organization:organization,p_organization_id:id,p_batches:body.eligible_batches,p_course_ids:body.eligible_course_ids,p_course_groups:body.eligible_course_groups,p_specializations:body.eligible_specializations,p_student_ids:ids});
     if(error){
       if(error.code==='23505')return res.status(409).json({error:{code:'DUPLICATE_ORGANIZATION',message:'An organization with that name already exists.'}});
@@ -90,18 +95,18 @@ organizations.patch('/:id',write,(req,res,next)=>{const id=z.uuid().safeParse(re
 
 organizations.post('/import',requireAdmin,async(req,res,next)=>{
   if(!configured)return unavailable(res);
-  const parsed=z.object({rows:z.array(schema).min(1).max(500)}).safeParse(req.body);
+  const parsed=z.object({rows:z.array(organizationImportSchema).min(1).max(500)}).safeParse(req.body);
   if(!parsed.success)return res.status(422).json({error:{code:'VALIDATION_ERROR',message:'Import must contain 1 to 500 valid organization rows.',details:parsed.error.issues.slice(0,30).map(issue=>({row:Number(issue.path[1])+2,field:issue.path.slice(2).join('.'),message:issue.message}))}});
   const names=new Set();
   for(const row of parsed.data.rows){const key=row.name.trim().toLowerCase();if(names.has(key))return res.status(422).json({error:{code:'DUPLICATE_IMPORT_ROW',message:`The file contains a duplicate organization name: ${row.name}.`}});names.add(key);}
   let imported=0;const failures=[];
   for(let index=0;index<parsed.data.rows.length;index++){
-    const body=parsed.data.rows[index];
+    const body=schema.parse(parsed.data.rows[index]);
     try{
       const {ids,unknown}=await resolveStudents(body.scholar_numbers);
       if(unknown.length){failures.push({row:index+2,message:`Unknown scholar numbers: ${unknown.slice(0,10).join(', ')}`});continue;}
       const highest=body.package_offered==null?null:body.package_unit==='inr'?body.package_offered/100000:body.package_offered;
-      const organization={name:body.name,purpose:body.purpose,contact_name:body.contact_name||null,contact_phone:body.contact_phone||null,contact_email:body.contact_email||null,placement_type:body.placement_type,status:body.status,highest_package_lpa:highest,package_details:body.package_details||null,notes:body.notes||null};
+      const organization={name:body.name,purpose:body.purpose||null,contact_name:body.contact_name||null,contact_phone:body.contact_phone||null,contact_email:body.contact_email||null,placement_type:body.placement_type,status:body.status,highest_package_lpa:highest,package_details:body.package_details||null,notes:body.notes||null};
       const {data,error}=await supabase.rpc('save_organization_record',{p_organization:organization,p_organization_id:null,p_batches:body.eligible_batches,p_course_ids:body.eligible_course_ids,p_course_groups:body.eligible_course_groups,p_specializations:body.eligible_specializations,p_student_ids:ids});
       if(error){failures.push({row:index+2,message:error.code==='23505'?'Organization already exists.':error.code==='23503'?'Invalid course or student reference.':'Could not save organization.'});continue;}
       imported++;await supabase.from('audit_logs').insert({actor_id:req.user.id,action:'organization.imported',entity_type:'organization',entity_id:data.id,metadata:{students:ids.length}});

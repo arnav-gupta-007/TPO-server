@@ -29,6 +29,10 @@ function effectiveStatus(student, studentOffers) {
   return 'not_placed';
 }
 
+function eligibleForPlacement(student, studentOffers) {
+  return student.eligibility_status==='eligible'&&!['withdrawn','debarred'].includes(effectiveStatus(student,studentOffers));
+}
+
 analytics.get('/dashboard', requirePermission('analytics:read'), requirePermission('students:read'), async (req,res,next)=>{
   try {
     if(!configured)return res.status(503).json({error:{code:'SERVICE_NOT_CONFIGURED',message:'Database connection is not configured.'}});
@@ -82,7 +86,9 @@ analytics.get('/dashboard', requirePermission('analytics:read'), requirePermissi
     const statuses=Object.fromEntries(STATUSES.map(s=>[s,0]));
     for(const student of view){const studentOffers=offerMap.get(student.id)||[];statuses[effectiveStatus(student,studentOffers)]++;}
     const placedCount=new Set(viewOffers.map(o=>o.student_id)).size;
-    const eligibleCount=view.filter(s=>s.eligibility_status==='eligible').length;
+    const eligibleStudents=view.filter(s=>eligibleForPlacement(s,offerMap.get(s.id)||[]));
+    const eligibleCount=eligibleStudents.length;
+    const eligiblePlacedCount=eligibleStudents.filter(s=>(offerMap.get(s.id)||[]).length>0).length;
     const highestPerStudent=new Map();
     for(const offer of viewOffers){
       if(offer.ctc_lpa==null)continue;
@@ -91,21 +97,21 @@ analytics.get('/dashboard', requirePermission('analytics:read'), requirePermissi
       const prior=highestPerStudent.get(offer.student_id);
       if(!prior||ctc>prior.ctc_lpa)highestPerStudent.set(offer.student_id,{ctc_lpa:ctc,organizationName:offer.organizations?.name||companyById.get(offer.organization_id)?.name||'—'});
     }
-    const packageGroups={UG:[],PG:[]};
+    const packageGroups={UG:[],PG:[],Unclassified:[]};
     for(const student of view){
-      const group=courseFor(student).level;
-      if(!packageGroups[group]||!offerMap.get(student.id)?.length)continue;
+      const level=courseFor(student).level,group=['UG','PG'].includes(level)?level:'Unclassified';
+      if(!offerMap.get(student.id)?.length)continue;
       const top=highestPerStudent.get(student.id);
       packageGroups[group].push({studentId:student.id,ctc_lpa:top?.ctc_lpa??null,organizationName:top?.organizationName??null,name:student.full_name});
     }
-    const packageSummary=Object.fromEntries(['UG','PG'].map(group=>{
+    const packageSummary=Object.fromEntries(['UG','PG','Unclassified'].map(group=>{
       const entries=packageGroups[group];
       const priced=entries.filter(item=>item.ctc_lpa!==null).sort((a,b)=>b.ctc_lpa-a.ctc_lpa);
       return [group,{studentsPlaced:entries.length,highestPackage:priced[0]?.ctc_lpa??null,highestStudent:priced[0]?.name??null,highestOrganization:priced[0]?.organizationName??null,averagePackage:priced.length?priced.reduce((sum,x)=>sum+x.ctc_lpa,0)/priced.length:null}];
     }));
     const schools=new Map();
-    for(const course of allCourses){if(course.school&&(!school||course.school===school)&&(!courseId||course.id===courseId)&&(!level||course.level===level))schools.set(course.school,schools.get(course.school)||{school:course.school,total:0,placed:0});}
-    for(const student of view){const key=courseFor(student).school||'Unspecified';const record=schools.get(key)||{school:key,total:0,placed:0};record.total++;if(offerMap.get(student.id)?.length)record.placed++;schools.set(key,record);}
+    for(const course of allCourses){if(course.school&&(!school||course.school===school)&&(!courseId||course.id===courseId)&&(!level||course.level===level))schools.set(course.school,schools.get(course.school)||{school:course.school,total:0,placed:0,eligible:0,eligiblePlaced:0});}
+    for(const student of view){const key=courseFor(student).school||'Unspecified';const record=schools.get(key)||{school:key,total:0,placed:0,eligible:0,eligiblePlaced:0};const studentOffers=offerMap.get(student.id)||[];record.total++;if(studentOffers.length)record.placed++;if(eligibleForPlacement(student,studentOffers)){record.eligible++;if(studentOffers.length)record.eligiblePlaced++;}schools.set(key,record);}
     const orgHighest=new Map();
     for(const organization of organizations){const value=organization.highest_package_lpa==null?NaN:Number(organization.highest_package_lpa);if(Number.isFinite(value))orgHighest.set(organization.id,{organization:organization.name,package:value});}
     const orgPackages=[...orgHighest.values()].sort((a,b)=>b.package-a.package);
@@ -122,13 +128,13 @@ analytics.get('/dashboard', requirePermission('analytics:read'), requirePermissi
     const bestCtc=[...highestPerStudent.values()].map(x=>x.ctc_lpa);
     const packageHighest=bestCtc.length?Math.max(...bestCtc):null;
     const response={
-      metrics:{totalStudents:total,eligibleStudents:eligibleCount,placedStudents:placedCount,placementRate:total?Math.round(placedCount/total*100):0,joined:statuses.placed_joined,notJoined:statuses.placed_not_joined,left:statuses.placed_left,notPlaced:statuses.not_placed,withdrawn:statuses.withdrawn,debarred:statuses.debarred,barredFromDrives:view.filter(s=>s.barred_from_drives).length,totalOffers:viewOffers.length,highestPackageOffered:orgFiltered[0]?.package??null,highestCtc:packageHighest,averageCtc:highestPerStudent.size?bestCtc.reduce((a,b)=>a+b,0)/bestCtc.length:null,activeDrives:driveCount.count||0},
+      metrics:{totalStudents:total,eligibleStudents:eligibleCount,placedStudents:placedCount,placementRate:eligibleCount?Math.round(eligiblePlacedCount/eligibleCount*100):0,joined:statuses.placed_joined,notJoined:statuses.placed_not_joined,left:statuses.placed_left,notPlaced:statuses.not_placed,withdrawn:statuses.withdrawn,debarred:statuses.debarred,barredFromDrives:view.filter(s=>s.barred_from_drives).length,totalOffers:viewOffers.length,highestPackageOffered:orgFiltered[0]?.package??null,highestCtc:packageHighest,averageCtc:highestPerStudent.size?bestCtc.reduce((a,b)=>a+b,0)/bestCtc.length:null,activeDrives:driveCount.count||0},
       packageSummary,
       organizationPackages:orgFiltered.slice(0,5),
       organizationPackageExtraCount:Math.max(0,orgFiltered.length-5),
-      schoolStats:[...schools.values()].map(x=>({...x,placementRate:x.total?Math.round(x.placed/x.total*100):0})).sort((a,b)=>a.school.localeCompare(b.school)),
+      schoolStats:[...schools.values()].map(x=>({...x,placementRate:x.eligible?Math.round(x.eligiblePlaced/x.eligible*100):0})).sort((a,b)=>a.school.localeCompare(b.school)),
       statusBreakdown:STATUSES.map(key=>({key,label:statusLabels[key],count:statuses[key]})),
-      levelComparison:['UG','PG'].map(key=>({level:key,placed:packageSummary[key].studentsPlaced,total:view.filter(s=>courseFor(s).level===key).length})),
+      levelComparison:['UG','PG','Unclassified'].map(key=>{const levelStudents=view.filter(s=>{const value=courseFor(s).level;return key==='Unclassified'?!['UG','PG'].includes(value):value===key;}),eligible=levelStudents.filter(s=>eligibleForPlacement(s,offerMap.get(s.id)||[]));return {level:key,placed:eligible.filter(s=>(offerMap.get(s.id)||[]).length>0).length,total:eligible.length};}),
       studentPreview:{items:rows,page:exportAll?1:page,pages:Math.max(1,Math.ceil(total/PAGE_SIZE)),total,pageSize:PAGE_SIZE},
       filterOptions:{schools:[...new Set(allCourses.map(course=>course.school).filter(Boolean))].sort(),courses:allCourses.map(({id,name,school,level,active})=>({id,name,school,level,active})).sort((a,b)=>a.name.localeCompare(b.name)),companies:organizations.map(o=>({id:o.id,name:o.name})).sort((a,b)=>a.name.localeCompare(b.name))},
       placementTrend:[],recentOffers,upcomingDrives:(upcoming||[]).map(x=>({id:x.id,date:x.drive_date,role:x.role||x.title,status:x.status,organizationName:x.organizations?.name,registeredCount:x.drive_registrations?.length||0}))
@@ -168,7 +174,7 @@ analytics.get('/course-summary', requirePermission('students:read'), async (req,
       return (!level||(catalogCourse?.level||student.courses?.level)===level)&&(!school||(catalogCourse?.school||student.courses?.school)===school)&&(!courseId||student.course_id===courseId)&&(!specializationFilter||specialization===specializationFilter)&&(!term||`${course} ${specialization} ${(catalogCourse?.specializations||[]).join(' ')}`.toLocaleLowerCase().includes(term));
     });
     const groups=new Map();
-    const makeRow=(courseIdValue,course,specialization,educationLevel)=>({courseId:courseIdValue||null,course,specialization:groupByCourse?(specializationFilter||'All specializations'):specialization,level:educationLevel||'Unspecified',totalStudents:0,eligibleStudents:0,placedStudents:0,placementPercentage:0,joinedStudents:0,notJoinedStudents:0,leftStudents:0,notPlacedStudents:0,withdrawnStudents:0,debarredStudents:0,totalOffers:0,highestCtc:null,averageCtc:null,_pricedStudentCount:0,_ctcTotal:0});
+    const makeRow=(courseIdValue,course,specialization,educationLevel)=>({courseId:courseIdValue||null,course,specialization:groupByCourse?(specializationFilter||'All specializations'):specialization,level:educationLevel||'Unspecified',totalStudents:0,eligibleStudents:0,eligiblePlacedStudents:0,placedStudents:0,placementPercentage:0,joinedStudents:0,notJoinedStudents:0,leftStudents:0,notPlacedStudents:0,withdrawnStudents:0,debarredStudents:0,totalOffers:0,highestCtc:null,averageCtc:null,_pricedStudentCount:0,_ctcTotal:0});
     for(const student of filtered){
       const catalogCourse=catalogById.get(student.course_id),course=catalogCourse?.name||student.courses?.name||'Unassigned',specialization=student.specialization||'Unspecified',educationLevel=catalogCourse?.level||student.courses?.level||'Unspecified';
       const key=groupByCourse?`course:${student.course_id||course}`:`${student.course_id||course}\u0000${specialization}`;
@@ -176,7 +182,9 @@ analytics.get('/course-summary', requirePermission('students:read'), async (req,
       if(!row){row=makeRow(student.course_id,course,specialization,educationLevel);groups.set(key,row);}
       row.totalStudents++;
       const studentOffers=offersByStudent.get(student.id)||[],status=effectiveStatus(student,studentOffers);
-      if(student.eligibility_status==='eligible'&&status!=='withdrawn'&&status!=='debarred')row.eligibleStudents++;
+      const isEligible=student.eligibility_status==='eligible'&&status!=='withdrawn'&&status!=='debarred';
+      if(isEligible)row.eligibleStudents++;
+      if(isEligible&&studentOffers.length)row.eligiblePlacedStudents++;
       if(studentOffers.length){row.placedStudents++;row.totalOffers+=studentOffers.length;}
       if(status==='placed_joined')row.joinedStudents++;
       if(status==='placed_not_joined')row.notJoinedStudents++;
@@ -199,14 +207,14 @@ analytics.get('/course-summary', requirePermission('students:read'), async (req,
         }
       }
     }
-    const rows=[...groups.values()].map(row=>({...row,placementPercentage:row.eligibleStudents?row.placedStudents/row.eligibleStudents*100:0,averageCtc:row._pricedStudentCount?row._ctcTotal/row._pricedStudentCount:null})).sort((a,b)=>a.course.localeCompare(b.course)||a.specialization.localeCompare(b.specialization));
+    const rows=[...groups.values()].map(row=>({...row,placementPercentage:row.eligibleStudents?row.eligiblePlacedStudents/row.eligibleStudents*100:0,averageCtc:row._pricedStudentCount?row._ctcTotal/row._pricedStudentCount:null})).sort((a,b)=>a.course.localeCompare(b.course)||a.specialization.localeCompare(b.specialization));
     const summary=rows.reduce((total,row)=>{
-      for(const key of ['totalStudents','eligibleStudents','placedStudents','joinedStudents','notJoinedStudents','leftStudents','notPlacedStudents','withdrawnStudents','debarredStudents','totalOffers'])total[key]+=row[key];
+      for(const key of ['totalStudents','eligibleStudents','eligiblePlacedStudents','placedStudents','joinedStudents','notJoinedStudents','leftStudents','notPlacedStudents','withdrawnStudents','debarredStudents','totalOffers'])total[key]+=row[key];
       if(row.highestCtc!==null)total.highestCtc=total.highestCtc===null?row.highestCtc:Math.max(total.highestCtc,row.highestCtc);
       total._ctcTotal+=row.averageCtc===null?0:row.averageCtc*row._pricedStudentCount;total._pricedStudentCount+=row._pricedStudentCount;
       return total;
-    },{totalStudents:0,eligibleStudents:0,placedStudents:0,joinedStudents:0,notJoinedStudents:0,leftStudents:0,notPlacedStudents:0,withdrawnStudents:0,debarredStudents:0,totalOffers:0,highestCtc:null,_ctcTotal:0,_pricedStudentCount:0});
-    summary.placementPercentage=summary.eligibleStudents?summary.placedStudents/summary.eligibleStudents*100:0;
+    },{totalStudents:0,eligibleStudents:0,eligiblePlacedStudents:0,placedStudents:0,joinedStudents:0,notJoinedStudents:0,leftStudents:0,notPlacedStudents:0,withdrawnStudents:0,debarredStudents:0,totalOffers:0,highestCtc:null,_ctcTotal:0,_pricedStudentCount:0});
+    summary.placementPercentage=summary.eligibleStudents?summary.eligiblePlacedStudents/summary.eligibleStudents*100:0;
     summary.averageCtc=summary._pricedStudentCount?summary._ctcTotal/summary._pricedStudentCount:null;
     delete summary._ctcTotal;delete summary._pricedStudentCount;
     const filters={schools:[...new Set(courses.map(course=>course.school).filter(Boolean))].sort((a,b)=>a.localeCompare(b)),courses:courses.map(({id,name,code,school,level,specializations})=>({id,name,code,school,level,specializations:specializations||[]}))};
@@ -227,6 +235,8 @@ analytics.get('/report', requirePermission('analytics:read'), requirePermission(
     const batch=String(req.query.batch||''),level=String(req.query.level||''),school=String(req.query.school||''),from=String(req.query.from||''),to=String(req.query.to||'');
     const courseById=new Map(courses.map(course=>[course.id,course])),courseFor=student=>courseById.get(student.course_id)||student.courses||{};
     const cohort=students.filter(s=>{const course=courseFor(s);return (!batch||String(s.batch)===batch)&&(!level||course.level===level)&&(!school||course.school===school);});
+    const offersByStudent=new Map();for(const offer of offers){const rows=offersByStudent.get(offer.student_id)||[];rows.push(offer);offersByStudent.set(offer.student_id,rows);}
+    const eligibleCohort=cohort.filter(student=>eligibleForPlacement(student,offersByStudent.get(student.id)||[]));
     const cohortIds=new Set(cohort.map(s=>s.id));
     const cohortById=new Map(cohort.map(s=>[s.id,s]));
     const dates=offers.filter(o=>(!from||o.created_at>=new Date(from).toISOString())&&(!to||o.created_at<new Date(new Date(to).getTime()+86400000).toISOString()));
@@ -238,16 +248,16 @@ analytics.get('/report', requirePermission('analytics:read'), requirePermission(
       if(amount!==null&&Number.isFinite(amount)&&(current.highest===null||amount>current.highest)){current.highest=amount;current.organization=offer.organizations?.name||'—';}
       perStudent.set(offer.student_id,current);
     }
-    const placed=perStudent.size,priced=[...perStudent.values()].filter(x=>x.highest!==null);
+    const placed=perStudent.size,eligiblePlaced=eligibleCohort.filter(student=>perStudent.has(student.id)).length,priced=[...perStudent.values()].filter(x=>x.highest!==null);
     const monthly=new Map();
     for(const offer of relevantOffers){const key=offer.created_at.slice(0,7),entry=monthly.get(key)||{month:key,offers:0,students:new Set()};entry.offers++;entry.students.add(offer.student_id);monthly.set(key,entry);}
     const courseMap=new Map();
-    for(const student of cohort){const course=courseFor(student),key=student.course_id||course.name||'Unassigned',row=courseMap.get(key)||{courseId:student.course_id||null,course:course.name||'Unassigned',total:0,placed:0};row.total++;if(perStudent.has(student.id))row.placed++;courseMap.set(key,row);}
-    for(const course of courses){if(!course.active||((level&&course.level!==level)||(school&&course.school!==school)))continue;const row=courseMap.get(course.id)||{courseId:course.id,course:course.name,total:0,placed:0};courseMap.set(course.id,row);}
+    for(const student of cohort){const course=courseFor(student),key=student.course_id||course.name||'Unassigned',row=courseMap.get(key)||{courseId:student.course_id||null,course:course.name||'Unassigned',total:0,placed:0,eligible:0,eligiblePlaced:0};const isEligible=eligibleForPlacement(student,offersByStudent.get(student.id)||[]);row.total++;if(isEligible)row.eligible++;if(perStudent.has(student.id)){row.placed++;if(isEligible)row.eligiblePlaced++;}courseMap.set(key,row);}
+    for(const course of courses){if(!course.active||((level&&course.level!==level)||(school&&course.school!==school)))continue;const row=courseMap.get(course.id)||{courseId:course.id,course:course.name,total:0,placed:0,eligible:0,eligiblePlaced:0};courseMap.set(course.id,row);}
     const organizationMap=new Map();
     for(const offer of relevantOffers){const key=offer.organizations?.name||'Unknown';organizationMap.set(key,(organizationMap.get(key)||0)+1);}
     const statusCounts=Object.fromEntries(['planning','active','completed','cancelled'].map(k=>[k,processes.filter(p=>p.status===k).length]));
     const progressCounts=Object.fromEntries(['pending','selected','rejected','withdrawn'].map(k=>[k,progress.filter(p=>p.status===k).length]));
-    res.json({data:{filters:{batches:[...new Set(students.map(s=>s.batch))].sort((a,b)=>b-a),schools:[...new Set(courses.map(course=>course.school).filter(Boolean))].sort(),levels:['UG','PG']},summary:{totalStudents:cohort.length,eligibleStudents:cohort.filter(s=>s.eligibility_status==='eligible').length,placedStudents:placed,placementRate:cohort.length?Math.round(placed/cohort.length*100):0,totalOffers:relevantOffers.length,averageCtc:priced.length?priced.reduce((sum,x)=>sum+x.highest,0)/priced.length:null,highestCtc:priced.length?Math.max(...priced.map(x=>x.highest)):null,activeProcesses:statusCounts.active||0,selectedCandidates:progressCounts.selected||0},monthlyTrend:[...monthly.values()].sort((a,b)=>a.month.localeCompare(b.month)).map(x=>({month:x.month,offers:x.offers,students:x.students.size})),courseBreakdown:[...courseMap.values()].map(x=>({...x,placementRate:x.total?Math.round(x.placed/x.total*100):0})).sort((a,b)=>b.total-a.total||a.course.localeCompare(b.course)),organizationBreakdown:[...organizationMap.entries()].map(([organization,offers])=>({organization,offers})).sort((a,b)=>b.offers-a.offers).slice(0,8),processStatus:statusCounts,candidateProgress:progressCounts,topPackages:priced.sort((a,b)=>b.highest-a.highest).slice(0,8).map((x,index)=>({rank:index+1,...x}))}});
+    res.json({data:{filters:{batches:[...new Set(students.map(s=>s.batch))].sort((a,b)=>b-a),schools:[...new Set(courses.map(course=>course.school).filter(Boolean))].sort(),levels:['UG','PG']},summary:{totalStudents:cohort.length,eligibleStudents:eligibleCohort.length,eligiblePlacedStudents:eligiblePlaced,placedStudents:placed,placementRate:eligibleCohort.length?Math.round(eligiblePlaced/eligibleCohort.length*100):0,totalOffers:relevantOffers.length,averageCtc:priced.length?priced.reduce((sum,x)=>sum+x.highest,0)/priced.length:null,highestCtc:priced.length?Math.max(...priced.map(x=>x.highest)):null,activeProcesses:statusCounts.active||0,selectedCandidates:progressCounts.selected||0},monthlyTrend:[...monthly.values()].sort((a,b)=>a.month.localeCompare(b.month)).map(x=>({month:x.month,offers:x.offers,students:x.students.size})),courseBreakdown:[...courseMap.values()].map(x=>({...x,placementRate:x.eligible?Math.round(x.eligiblePlaced/x.eligible*100):0})).sort((a,b)=>b.total-a.total||a.course.localeCompare(b.course)),organizationBreakdown:[...organizationMap.entries()].map(([organization,offers])=>({organization,offers})).sort((a,b)=>b.offers-a.offers).slice(0,8),processStatus:statusCounts,candidateProgress:progressCounts,topPackages:priced.sort((a,b)=>b.highest-a.highest).slice(0,8).map((x,index)=>({rank:index+1,...x}))}});
   } catch(error){next(Object.assign(error,{status:error.status||400,code:error.code||'REPORT_FAILED'}));}
 });
