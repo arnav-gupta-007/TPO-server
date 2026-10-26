@@ -70,6 +70,38 @@ recruitment.post('/drives/:driveId/register',canManageDrives,async(req,res,next)
   res.status(201).json({data});
 });
 
+recruitment.post('/drives/:driveId/bulk-register',canManageDrives,async(req,res,next)=>{
+  if(configuredOr503(req,res))return;
+  const id=driveIdSchema.safeParse(req.params.driveId),body=z.object({scholar_numbers:z.array(z.string().trim().min(1).max(50)).min(1).max(500)}).safeParse(req.body);
+  if(!id.success||!body.success)return res.status(422).json({error:{code:'VALIDATION_ERROR',message:'Provide 1 to 500 scholar numbers.'}});
+  const scholars=body.data.scholar_numbers.map(value=>value.trim()),seen=new Set();
+  const duplicate=scholars.find(value=>{const key=value.toLowerCase();if(seen.has(key))return true;seen.add(key);return false;});
+  if(duplicate)return res.status(422).json({error:{code:'DUPLICATE_IMPORT_ROW',message:`Scholar number ${duplicate} appears more than once.`}});
+  try{
+    const {data:students,error:studentError}=await supabase.from('students').select('id,scholar_number').is('archived_at',null).in('scholar_number',scholars);
+    if(studentError)return next(fail('Could not verify the uploaded students'));
+    const studentByScholar=new Map((students||[]).map(student=>[student.scholar_number,student]));
+    const ids=(students||[]).map(student=>student.id);
+    const [eligibleResult,registeredResult]=await Promise.all([
+      ids.length?supabase.from('drive_eligible_students').select('student_id').eq('drive_id',id.data).eq('status','eligible').in('student_id',ids):Promise.resolve({data:[],error:null}),
+      ids.length?supabase.from('drive_registrations').select('student_id').eq('drive_id',id.data).in('student_id',ids):Promise.resolve({data:[],error:null}),
+    ]);
+    if(eligibleResult.error||registeredResult.error)return next(fail('Could not verify drive eligibility or existing registrations'));
+    const eligible=new Set((eligibleResult.data||[]).map(row=>row.student_id)),registered=new Set((registeredResult.data||[]).map(row=>row.student_id));
+    const items=[];
+    for(const scholar_number of scholars){
+      const student=studentByScholar.get(scholar_number);
+      if(!student){items.push({scholar_number,status:'rejected',reason:'Student not found or archived.'});continue;}
+      if(registered.has(student.id)){items.push({scholar_number,status:'rejected',reason:'Already registered for this drive.'});continue;}
+      if(!eligible.has(student.id)){items.push({scholar_number,status:'rejected',reason:'Not on this drive’s confirmed eligible list.'});continue;}
+      const {error}=await supabase.rpc('register_for_campus_drive',{p_drive_id:id.data,p_student_id:student.id});
+      if(error){items.push({scholar_number,status:'rejected',reason:error.message||'Registration could not be completed.'});continue;}
+      registered.add(student.id);items.push({scholar_number,status:'registered',reason:'Registered after eligibility and drive-window checks.'});
+    }
+    res.json({data:{items,registered:items.filter(item=>item.status==='registered').length,rejected:items.filter(item=>item.status==='rejected').length}});
+  }catch(error){next(error);}
+});
+
 const eligibilitySchema=z.object({course_ids:z.array(z.uuid()).max(200).default([]),batches:z.array(z.number().int().min(1950).max(2100)).max(50).default([]),specializations:z.array(z.string().trim().min(1).max(120)).max(300).default([]),min_cgpa:z.number().min(0).max(10).nullable().optional(),max_cgpa:z.number().min(0).max(10).nullable().optional(),min_class_10_percentage:z.number().min(0).max(100).nullable().optional(),min_class_12_percentage:z.number().min(0).max(100).nullable().optional(),min_graduation_percentage:z.number().min(0).max(100).nullable().optional(),max_active_backlogs:z.number().int().min(0).nullable().optional(),max_historical_backlogs:z.number().int().min(0).nullable().optional(),allowed_placement_statuses:z.array(z.enum(['unplaced','placed','internship','opted_out','debarred'])).min(1).default(['unplaced']),exclude_students_with_offers:z.boolean().default(false),manual_overrides:z.array(z.object({student_id:z.uuid(),status:z.enum(['eligible','excluded']),reason:z.string().trim().min(5).max(1000)})).max(1000).default([])});
 recruitment.get('/drives/:driveId/eligibility/saved',canRead,async(req,res,next)=>{
   if(configuredOr503(req,res))return;
@@ -227,6 +259,7 @@ recruitment.put('/rounds/:roundId/students/:studentId',canWrite,async(req,res,ne
   if(!roundId.success||!studentId.success||!body.success)return res.status(422).json({error:{code:'VALIDATION_ERROR',message:'Choose valid attendance or round result values.'}});
   const {data:prior}=await supabase.from('recruitment_progress').select('attendance_status,result_status').eq('round_id',roundId.data).eq('student_id',studentId.data).maybeSingle();
   const nextResult=body.data.result_status||(body.data.status?({selected:'passed',rejected:'failed',withdrawn:'withdrawn',pending:'pending'}[body.data.status]):undefined);
+  if(nextResult&&(body.data.attendance_status??prior?.attendance_status)!=='present')return res.status(422).json({error:{code:'ATTENDANCE_REQUIRED',message:'Mark this student present before entering a round result.'}});
   if(nextResult&&['passed','failed','withdrawn'].includes(nextResult)){
     const {data:round}=await supabase.from('recruitment_rounds').select('process_id,round_order').eq('id',roundId.data).maybeSingle();
     if(round?.round_order>1){const {data:previous}=await supabase.from('recruitment_rounds').select('id').eq('process_id',round.process_id).eq('round_order',round.round_order-1).maybeSingle();if(previous){const {data:progress}=await supabase.from('recruitment_progress').select('result_status').eq('round_id',previous.id).eq('student_id',studentId.data).maybeSingle();if(progress?.result_status!=='passed')return res.status(409).json({error:{code:'ROUND_PROGRESSION_BLOCKED',message:'Only students who passed the previous round can be evaluated in this round.'}});}}

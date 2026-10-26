@@ -1,6 +1,5 @@
 import express from 'express';
 import cors from 'cors';
-import rateLimit from 'express-rate-limit';
 import { requireAuth } from './middleware/auth.js';
 import { notFound, errorHandler } from './middleware/errors.js';
 import { students } from './modules/students.js';
@@ -21,8 +20,6 @@ app.use(cors({origin:process.env.CLIENT_ORIGIN||'http://localhost:5173',credenti
 app.use(express.json({limit:'5mb'}));
 app.use((req,res,next)=>{req.id=crypto.randomUUID();res.setHeader('X-Request-Id',req.id);next();});
 app.get('/api/v1/health',(req,res)=>res.json({data:{status:'ok'}}));
-app.use('/api/v1',rateLimit({windowMs:60_000,limit:180,standardHeaders:true,legacyHeaders:false}));
-app.use('/api/v1/auth',rateLimit({windowMs:15*60_000,limit:8,standardHeaders:true,legacyHeaders:false}));
 app.use('/api/v1/auth',auth);
 app.use('/api/v1',requireAuth);
 app.use('/api/v1/students',students);
