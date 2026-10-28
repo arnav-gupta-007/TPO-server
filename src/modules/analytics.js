@@ -22,15 +22,19 @@ function effectiveStatus(student, studentOffers) {
   const value=student.placement_status;
   if(value==='withdrawn'||value==='opted_out')return 'withdrawn';
   if(value==='debarred')return value;
-  if(value==='placed_left'||studentOffers.some(o=>o.joining_status==='left'))return 'placed_left';
-  if(value==='placed_joined'||studentOffers.some(o=>o.joining_status==='joined'))return 'placed_joined';
-  if(value==='placed_not_joined'||studentOffers.some(o=>o.joining_status==='not_joined'))return 'placed_not_joined';
-  if(studentOffers.length||value==='placed'||value==='internship')return 'placed';
+  if(studentOffers.some(offer=>offer.status==='accepted'))return 'placed_joined';
+  if(studentOffers.some(offer=>offer.status==='pending'))return 'placed';
+  if(studentOffers.some(offer=>offer.status==='rejected'))return 'placed_not_joined';
+  if(studentOffers.length)return 'placed';
   return 'not_placed';
 }
 
+function isPlaced(student, studentOffers) {
+  return studentOffers.length>0;
+}
+
 function eligibleForPlacement(student, studentOffers) {
-  return student.eligibility_status==='eligible'&&!['withdrawn','debarred'].includes(effectiveStatus(student,studentOffers));
+  return student.eligibility_status==='eligible'&&!['withdrawn','opted_out','debarred'].includes(student.placement_status);
 }
 
 analytics.get('/dashboard', requirePermission('analytics:read'), requirePermission('students:read'), async (req,res,next)=>{
@@ -85,10 +89,10 @@ analytics.get('/dashboard', requirePermission('analytics:read'), requirePermissi
     for(const offer of viewOffers){const list=offerMap.get(offer.student_id)||[];list.push(offer);offerMap.set(offer.student_id,list);}
     const statuses=Object.fromEntries(STATUSES.map(s=>[s,0]));
     for(const student of view){const studentOffers=offerMap.get(student.id)||[];statuses[effectiveStatus(student,studentOffers)]++;}
-    const placedCount=new Set(viewOffers.map(o=>o.student_id)).size;
+    const placedCount=view.filter(student=>isPlaced(student,offerMap.get(student.id)||[])).length;
     const eligibleStudents=view.filter(s=>eligibleForPlacement(s,offerMap.get(s.id)||[]));
     const eligibleCount=eligibleStudents.length;
-    const eligiblePlacedCount=eligibleStudents.filter(s=>(offerMap.get(s.id)||[]).length>0).length;
+    const eligiblePlacedCount=eligibleStudents.filter(s=>isPlaced(s,offerMap.get(s.id)||[])).length;
     const highestPerStudent=new Map();
     for(const offer of viewOffers){
       if(offer.ctc_lpa==null)continue;
@@ -100,7 +104,7 @@ analytics.get('/dashboard', requirePermission('analytics:read'), requirePermissi
     const packageGroups={UG:[],PG:[],Unclassified:[]};
     for(const student of view){
       const level=courseFor(student).level,group=['UG','PG'].includes(level)?level:'Unclassified';
-      if(!offerMap.get(student.id)?.length)continue;
+      if(!isPlaced(student,offerMap.get(student.id)||[]))continue;
       const top=highestPerStudent.get(student.id);
       packageGroups[group].push({studentId:student.id,ctc_lpa:top?.ctc_lpa??null,organizationName:top?.organizationName??null,name:student.full_name});
     }
@@ -111,15 +115,18 @@ analytics.get('/dashboard', requirePermission('analytics:read'), requirePermissi
     }));
     const schools=new Map();
     for(const course of allCourses){if(course.school&&(!school||course.school===school)&&(!courseId||course.id===courseId)&&(!level||course.level===level))schools.set(course.school,schools.get(course.school)||{school:course.school,total:0,placed:0,eligible:0,eligiblePlaced:0});}
-    for(const student of view){const key=courseFor(student).school||'Unspecified';const record=schools.get(key)||{school:key,total:0,placed:0,eligible:0,eligiblePlaced:0};const studentOffers=offerMap.get(student.id)||[];record.total++;if(studentOffers.length)record.placed++;if(eligibleForPlacement(student,studentOffers)){record.eligible++;if(studentOffers.length)record.eligiblePlaced++;}schools.set(key,record);}
+    for(const student of view){const key=courseFor(student).school||'Unspecified';const record=schools.get(key)||{school:key,total:0,placed:0,eligible:0,eligiblePlaced:0};const studentOffers=offerMap.get(student.id)||[],placed=isPlaced(student,studentOffers);record.total++;if(placed)record.placed++;if(eligibleForPlacement(student,studentOffers)){record.eligible++;if(placed)record.eligiblePlaced++;}schools.set(key,record);}
     const orgHighest=new Map();
-    for(const organization of organizations){const value=organization.highest_package_lpa==null?NaN:Number(organization.highest_package_lpa);if(Number.isFinite(value))orgHighest.set(organization.id,{organization:organization.name,package:value});}
+    for(const organization of organizations){const value=organization.highest_package_lpa==null?NaN:Number(organization.highest_package_lpa);if(Number.isFinite(value))orgHighest.set(organization.id,{organization:organization.name,package:value,fromOffer:false});}
+    const actualOrgHighest=new Map();
+    for(const offer of viewOffers){const value=offer.ctc_lpa==null?NaN:Number(offer.ctc_lpa);if(!Number.isFinite(value))continue;const current=actualOrgHighest.get(offer.organization_id);if(!current||value>current.package)actualOrgHighest.set(offer.organization_id,{organization:offer.organizations?.name||companyById.get(offer.organization_id)?.name||'—',package:value,fromOffer:true});}
+    for(const [organizationId,packageRecord] of actualOrgHighest)orgHighest.set(organizationId,packageRecord);
     const orgPackages=[...orgHighest.values()].sort((a,b)=>b.package-a.package);
     const rows=visible.map((student,index)=>{
       const studentOffers=offerMap.get(student.id)||[];
       const top=highestPerStudent.get(student.id);
       const course=courseFor(student);
-      return {id:student.id,courseId:student.course_id,serial:(exportAll?0:(page-1)*PAGE_SIZE)+index+1,scholarNumber:student.scholar_number,name:student.full_name,phone:student.phone,email:student.email,batch:student.batch,cgpa:student.cgpa,course:course.name||'—',specialization:student.specialization||'—',school:course.school||'—',level:course.level||'—',status:statusLabels[effectiveStatus(student,studentOffers)],statusKey:effectiveStatus(student,studentOffers),offerCount:studentOffers.length,highestOffer:top?.ctc_lpa??null,highestOfferCompany:top?.organizationName??null,joined:studentOffers.some(o=>o.joining_status==='joined'),barredFromDrives:Boolean(student.barred_from_drives)};
+      return {id:student.id,courseId:student.course_id,serial:(exportAll?0:(page-1)*PAGE_SIZE)+index+1,scholarNumber:student.scholar_number,name:student.full_name,phone:student.phone,email:student.email,batch:student.batch,cgpa:student.cgpa,course:course.name||'—',specialization:student.specialization||'—',school:course.school||'—',level:course.level||'—',status:statusLabels[effectiveStatus(student,studentOffers)],statusKey:effectiveStatus(student,studentOffers),offerCount:studentOffers.length,highestOffer:top?.ctc_lpa??null,highestOfferCompany:top?.organizationName??null,joined:studentOffers.some(offer=>offer.status==='accepted'),barredFromDrives:Boolean(student.barred_from_drives)};
     });
     const recentOffers=[...viewOffers].sort((a,b)=>new Date(b.created_at)-new Date(a.created_at)).slice(0,4).map(o=>({id:o.id,ctcLpa:o.ctc_lpa,offerType:o.offer_type,status:o.status,organizationName:o.organizations?.name||companyById.get(o.organization_id)?.name,studentName:studentById.get(o.student_id)?.full_name}));
     const {data:upcoming,error:upcomingError}=await supabase.from('campus_drives').select('id,title,role,drive_date,status,organizations(name),drive_registrations(id)').gte('drive_date',new Date().toISOString().slice(0,10)).order('drive_date').limit(4);
@@ -134,7 +141,7 @@ analytics.get('/dashboard', requirePermission('analytics:read'), requirePermissi
       organizationPackageExtraCount:Math.max(0,orgFiltered.length-5),
       schoolStats:[...schools.values()].map(x=>({...x,placementRate:x.eligible?Math.round(x.eligiblePlaced/x.eligible*100):0})).sort((a,b)=>a.school.localeCompare(b.school)),
       statusBreakdown:STATUSES.map(key=>({key,label:statusLabels[key],count:statuses[key]})),
-      levelComparison:['UG','PG','Unclassified'].map(key=>{const levelStudents=view.filter(s=>{const value=courseFor(s).level;return key==='Unclassified'?!['UG','PG'].includes(value):value===key;}),eligible=levelStudents.filter(s=>eligibleForPlacement(s,offerMap.get(s.id)||[]));return {level:key,placed:eligible.filter(s=>(offerMap.get(s.id)||[]).length>0).length,total:eligible.length};}),
+      levelComparison:['UG','PG','Unclassified'].map(key=>{const levelStudents=view.filter(s=>{const value=courseFor(s).level;return key==='Unclassified'?!['UG','PG'].includes(value):value===key;}),eligible=levelStudents.filter(s=>eligibleForPlacement(s,offerMap.get(s.id)||[]));return {level:key,placed:eligible.filter(s=>isPlaced(s,offerMap.get(s.id)||[])).length,total:eligible.length};}),
       studentPreview:{items:rows,page:exportAll?1:page,pages:Math.max(1,Math.ceil(total/PAGE_SIZE)),total,pageSize:PAGE_SIZE},
       filterOptions:{schools:[...new Set(allCourses.map(course=>course.school).filter(Boolean))].sort(),courses:allCourses.map(({id,name,school,level,active})=>({id,name,school,level,active})).sort((a,b)=>a.name.localeCompare(b.name)),companies:organizations.map(o=>({id:o.id,name:o.name})).sort((a,b)=>a.name.localeCompare(b.name))},
       placementTrend:[],recentOffers,upcomingDrives:(upcoming||[]).map(x=>({id:x.id,date:x.drive_date,role:x.role||x.title,status:x.status,organizationName:x.organizations?.name,registeredCount:x.drive_registrations?.length||0}))
@@ -149,7 +156,7 @@ analytics.get('/course-summary', requirePermission('students:read'), async (req,
     if(!configured)return res.status(503).json({error:{code:'SERVICE_NOT_CONFIGURED',message:'Database connection is not configured.'}});
     const [students,offers,catalogResult]=await Promise.all([
       fetchAll('students','id,full_name,scholar_number,eligibility_status,placement_status,course_id,specialization,courses(name,school,level)',q=>q.is('archived_at',null)),
-      fetchAll('offers','id,student_id,ctc_lpa,joining_status'),
+      fetchAll('offers','id,student_id,ctc_lpa,status'),
       (async()=>{
         let result=await supabase.from('courses').select('id,name,code,school,level,specializations').eq('active',true).order('level').order('name');
         if(result.error&&(result.error.code==='42703'||result.error.code==='PGRST204'||/specializations.*(does not exist|schema cache)|column.*specializations/i.test(result.error.message||''))){
@@ -184,8 +191,10 @@ analytics.get('/course-summary', requirePermission('students:read'), async (req,
       const studentOffers=offersByStudent.get(student.id)||[],status=effectiveStatus(student,studentOffers);
       const isEligible=student.eligibility_status==='eligible'&&status!=='withdrawn'&&status!=='debarred';
       if(isEligible)row.eligibleStudents++;
-      if(isEligible&&studentOffers.length)row.eligiblePlacedStudents++;
-      if(studentOffers.length){row.placedStudents++;row.totalOffers+=studentOffers.length;}
+      const placed=isPlaced(student,studentOffers);
+      if(isEligible&&placed)row.eligiblePlacedStudents++;
+      if(placed)row.placedStudents++;
+      row.totalOffers+=studentOffers.length;
       if(status==='placed_joined')row.joinedStudents++;
       if(status==='placed_not_joined')row.notJoinedStudents++;
       if(status==='placed_left')row.leftStudents++;
@@ -227,9 +236,9 @@ analytics.get('/report', requirePermission('analytics:read'), requirePermission(
     if(!configured)return res.status(503).json({error:{code:'SERVICE_NOT_CONFIGURED',message:'Database connection is not configured.'}});
     const [students,offers,processes,progress,courses]=await Promise.all([
       fetchAll('students','id,full_name,scholar_number,batch,eligibility_status,placement_status,course_id,courses(name,school,level)',q=>q.is('archived_at',null)),
-      fetchAll('offers','id,student_id,organization_id,ctc_lpa,status,joining_status,created_at,organizations(name)'),
+      fetchAll('offers','id,student_id,organization_id,drive_id,ctc_lpa,status,joining_status,created_at,organizations(name)'),
       fetchAll('recruitment_processes','id,status'),
-      fetchAll('recruitment_progress','id,status'),
+      fetchAll('recruitment_progress','id,student_id,status'),
       fetchAll('courses','id,name,school,level,active',q=>q.order('name')),
     ]);
     const batch=String(req.query.batch||''),level=String(req.query.level||''),school=String(req.query.school||''),from=String(req.query.from||''),to=String(req.query.to||'');
@@ -242,7 +251,8 @@ analytics.get('/report', requirePermission('analytics:read'), requirePermission(
     const dates=offers.filter(o=>(!from||o.created_at>=new Date(from).toISOString())&&(!to||o.created_at<new Date(new Date(to).getTime()+86400000).toISOString()));
     const relevantOffers=dates.filter(o=>cohortIds.has(o.student_id));
     const perStudent=new Map();
-    for(const offer of relevantOffers){
+    const placedOffers=relevantOffers;
+    for(const offer of placedOffers){
       const amount=offer.ctc_lpa==null?null:Number(offer.ctc_lpa),student=cohortById.get(offer.student_id),current=perStudent.get(offer.student_id)||{highest:null,organization:null,offers:0,student:student?.full_name||'—'};
       current.offers++;
       if(amount!==null&&Number.isFinite(amount)&&(current.highest===null||amount>current.highest)){current.highest=amount;current.organization=offer.organizations?.name||'—';}
@@ -257,7 +267,11 @@ analytics.get('/report', requirePermission('analytics:read'), requirePermission(
     const organizationMap=new Map();
     for(const offer of relevantOffers){const key=offer.organizations?.name||'Unknown';organizationMap.set(key,(organizationMap.get(key)||0)+1);}
     const statusCounts=Object.fromEntries(['planning','active','completed','cancelled'].map(k=>[k,processes.filter(p=>p.status===k).length]));
-    const progressCounts=Object.fromEntries(['pending','selected','rejected','withdrawn'].map(k=>[k,progress.filter(p=>p.status===k).length]));
-    res.json({data:{filters:{batches:[...new Set(students.map(s=>s.batch))].sort((a,b)=>b-a),schools:[...new Set(courses.map(course=>course.school).filter(Boolean))].sort(),levels:['UG','PG']},summary:{totalStudents:cohort.length,eligibleStudents:eligibleCohort.length,eligiblePlacedStudents:eligiblePlaced,placedStudents:placed,placementRate:eligibleCohort.length?Math.round(eligiblePlaced/eligibleCohort.length*100):0,totalOffers:relevantOffers.length,averageCtc:priced.length?priced.reduce((sum,x)=>sum+x.highest,0)/priced.length:null,highestCtc:priced.length?Math.max(...priced.map(x=>x.highest)):null,activeProcesses:statusCounts.active||0,selectedCandidates:progressCounts.selected||0},monthlyTrend:[...monthly.values()].sort((a,b)=>a.month.localeCompare(b.month)).map(x=>({month:x.month,offers:x.offers,students:x.students.size})),courseBreakdown:[...courseMap.values()].map(x=>({...x,placementRate:x.eligible?Math.round(x.eligiblePlaced/x.eligible*100):0})).sort((a,b)=>b.total-a.total||a.course.localeCompare(b.course)),organizationBreakdown:[...organizationMap.entries()].map(([organization,offers])=>({organization,offers})).sort((a,b)=>b.offers-a.offers).slice(0,8),processStatus:statusCounts,candidateProgress:progressCounts,topPackages:priced.sort((a,b)=>b.highest-a.highest).slice(0,8).map((x,index)=>({rank:index+1,...x}))}});
+    // Keep the candidate pipeline chart in sync with the selected cohort filters.
+    const cohortProgress=progress.filter(row=>cohortIds.has(row.student_id));
+    const progressCounts=Object.fromEntries(['pending','selected','rejected','withdrawn'].map(k=>[k,cohortProgress.filter(p=>p.status===k).length]));
+    const selectedCandidates=new Set(relevantOffers.filter(offer=>offer.drive_id).map(offer=>offer.student_id)).size;
+    const joinedStudents=new Set(relevantOffers.filter(offer=>offer.status==='accepted').map(offer=>offer.student_id)).size;
+    res.json({data:{filters:{batches:[...new Set(students.map(s=>s.batch))].sort((a,b)=>b-a),schools:[...new Set(courses.map(course=>course.school).filter(Boolean))].sort(),levels:['UG','PG']},summary:{totalStudents:cohort.length,eligibleStudents:eligibleCohort.length,eligiblePlacedStudents:eligiblePlaced,placedStudents:placed,joinedStudents,placementRate:eligibleCohort.length?Math.round(eligiblePlaced/eligibleCohort.length*100):0,totalOffers:relevantOffers.length,averageCtc:priced.length?priced.reduce((sum,x)=>sum+x.highest,0)/priced.length:null,highestCtc:priced.length?Math.max(...priced.map(x=>x.highest)):null,activeProcesses:statusCounts.active||0,selectedCandidates},monthlyTrend:[...monthly.values()].sort((a,b)=>a.month.localeCompare(b.month)).map(x=>({month:x.month,offers:x.offers,students:x.students.size})),courseBreakdown:[...courseMap.values()].map(x=>({...x,placementRate:x.eligible?Math.round(x.eligiblePlaced/x.eligible*100):0})).sort((a,b)=>b.total-a.total||a.course.localeCompare(b.course)),organizationBreakdown:[...organizationMap.entries()].map(([organization,offers])=>({organization,offers})).sort((a,b)=>b.offers-a.offers).slice(0,8),processStatus:statusCounts,candidateProgress:progressCounts,topPackages:priced.sort((a,b)=>b.highest-a.highest).slice(0,8).map((x,index)=>({rank:index+1,...x}))}});
   } catch(error){next(Object.assign(error,{status:error.status||400,code:error.code||'REPORT_FAILED'}));}
 });

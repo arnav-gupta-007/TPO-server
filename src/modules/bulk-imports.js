@@ -2,6 +2,7 @@ import { Router } from 'express';
 import { z } from 'zod';
 import { supabase, configured } from '../config/supabase.js';
 import { requireAdmin } from '../middleware/auth.js';
+import { resetLaterRoundProgress, syncDriveOfferForStudent } from './recruitment.js';
 
 export const bulkImports=Router();
 const unavailable=(res)=>res.status(503).json({error:{code:'SERVICE_NOT_CONFIGURED',message:'Database connection is not configured.'}});
@@ -62,6 +63,18 @@ bulkImports.post('/results',requireAdmin,async(req,res,next)=>{
     const values=parsed.data.rows.map(row=>({round_id:row.round_id,student_id:students.get(row.scholar_number),status:row.status,result_status:resultStatus[row.status],notes:row.notes,evaluated_by:req.user.id,decided_at:new Date().toISOString(),updated_by:req.user.id}));
     const {data,error}=await supabase.from('recruitment_progress').upsert(values,{onConflict:'round_id,student_id'}).select('id');
     if(error)return next(Object.assign(new Error('Result import failed. Check that round IDs exist.'),{status:422,code:'IMPORT_FAILED'}));
+    const roundIds=[...new Set(parsed.data.rows.map(row=>row.round_id))];
+    const {data:rounds,error:roundError}=await supabase.from('recruitment_rounds').select('id,process_id,round_order').in('id',roundIds);
+    if(roundError)return next(Object.assign(new Error('Results were imported, but their rounds could not be reconciled.'),{status:500,code:'RESULT_RECONCILIATION_FAILED'}));
+    const roundById=new Map((rounds||[]).map(round=>[round.id,round]));
+    const affected=new Map();
+    for(const row of parsed.data.rows){
+      const round=roundById.get(row.round_id),studentId=students.get(row.scholar_number),result=resultStatus[row.status];
+      if(!round)continue;
+      if(result!=='passed')await resetLaterRoundProgress(round.process_id,round.round_order,studentId,req.user.id,round.id,result);
+      affected.set(`${round.process_id}:${studentId}`,{processId:round.process_id,studentId,roundId:round.id,result});
+    }
+    for(const item of affected.values())await syncDriveOfferForStudent(item.processId,item.studentId,req.user.id,item.roundId,item.result);
     await supabase.from('audit_logs').insert({actor_id:req.user.id,action:'recruitment.results.imported',entity_type:'recruitment_progress',metadata:{count:data?.length||0}});
     res.status(201).json({data:{imported:data?.length||0}});
   }catch(error){next(Object.assign(new Error('Could not resolve result students.'),{status:400,code:'IMPORT_FAILED'}));}
