@@ -8,8 +8,9 @@ const verifySchema=phoneSchema.extend({token:z.string().trim().regex(/^\d{6,8}$/
 const passwordSchema=z.object({email:z.email().trim().toLowerCase(),password:z.string().min(8,'Password must be at least 8 characters.').max(256,'Password is too long.')});
 const pause=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 const transientAuthError=error=>error?.name==='AuthRetryableFetchError';
+const SESSION_TTL_SECONDS=2*24*60*60;
 
-async function issueStaffSession(user,session,res){
+async function issueStaffSession(user,session,res,sessionExpiresAt=Math.floor(Date.now()/1000)+SESSION_TTL_SECONDS){
   let profileResult;
   for(let attempt=0;attempt<2;attempt++){
     try{
@@ -23,8 +24,19 @@ async function issueStaffSession(user,session,res){
   const {data:profile,error:profileError}=profileResult||{};
   if(profileError?.status>=500)return res.status(503).json({error:{code:'PROFILE_LOOKUP_TEMPORARILY_UNAVAILABLE',message:'Sign-in succeeded, but your staff profile could not be loaded. Please retry shortly.'}});
   if(profileError||!profile?.active)return res.status(403).json({error:{code:'ACCESS_DENIED',message:'This account does not have placement portal access.'}});
-  return res.json({data:{accessToken:session.access_token,expiresAt:session.expires_at,user:{id:profile.id,name:profile.full_name,role:profile.role,permissions:profile.permissions}}});
+  return res.json({data:{accessToken:session.access_token,refreshToken:session.refresh_token,expiresAt:session.expires_at,sessionExpiresAt,user:{id:profile.id,name:profile.full_name,role:profile.role,permissions:profile.permissions}}});
 }
+
+auth.post('/refresh',async(req,res)=>{
+  if(!authClient||!configured)return res.status(503).json({error:{code:'AUTH_NOT_CONFIGURED',message:'Authentication is not fully configured.'}});
+  const refreshToken=z.string().trim().min(1).safeParse(req.body?.refreshToken);
+  if(!refreshToken.success)return res.status(422).json({error:{code:'VALIDATION_ERROR',message:'A refresh token is required.'}});
+  const sessionExpiresAt=z.number().int().positive().safeParse(Number(req.body?.sessionExpiresAt));
+  if(!sessionExpiresAt.success||sessionExpiresAt.data<=Math.floor(Date.now()/1000))return res.status(401).json({error:{code:'INVALID_SESSION',message:'Your session has expired.'}});
+  const {data,error}=await authClient.auth.refreshSession({refresh_token:refreshToken.data});
+  if(error||!data.user||!data.session)return res.status(401).json({error:{code:'INVALID_SESSION',message:'Your session is invalid or expired.'}});
+  return issueStaffSession(data.user,data.session,res,sessionExpiresAt.data);
+});
 
 auth.post('/otp',async(req,res)=>{
   if(!authClient)return res.status(503).json({error:{code:'AUTH_NOT_CONFIGURED',message:`Authentication is not configured. Add ${missingAuthConfig.join(' and ')} to server/.env and restart the API.`}});

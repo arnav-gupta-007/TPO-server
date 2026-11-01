@@ -20,12 +20,12 @@ const organizationImportSchema=z.object({
 const fail=(message,code='QUERY_FAILED')=>Object.assign(new Error(message),{status:400,code});
 const unavailable=(res)=>res.status(503).json({error:{code:'SERVICE_NOT_CONFIGURED',message:'Database connection is not configured.'}});
 const selection='id,serial_no,name,purpose,contact_name,contact_phone,contact_email,placement_type,status,highest_package_lpa,package_details,notes,created_at,organization_eligible_batches(batch),organization_eligible_courses(course_id,course_group,courses(name)),organization_eligible_specializations(specialization),organization_student_lists(students(scholar_number,courses(level)))';
-function shape(row, offerRows=[]){
+function shape(row, offerRows=[], driveRows=[]){
   const studentRows=(row.organization_student_lists||[]).map(item=>item.students).filter(Boolean);
   const uniqueStudents=new Map();
   for(const offer of offerRows){const item=uniqueStudents.get(offer.student_id)||{joined:false,level:offer.students?.courses?.level};item.joined||=offer.status==='accepted';uniqueStudents.set(offer.student_id,item);}
-  const pricedOffers=offerRows.map(offer=>offer.ctc_lpa==null?NaN:Number(offer.ctc_lpa)).filter(Number.isFinite);
-  return {...row,eligibleBatches:(row.organization_eligible_batches||[]).map(item=>item.batch).sort((a,b)=>a-b),eligibleCourses:(row.organization_eligible_courses||[]).map(item=>item.course_group?`${item.course_group} (all)`:item.courses?.name).filter(Boolean),eligibleCourseIds:(row.organization_eligible_courses||[]).map(item=>item.course_id).filter(Boolean),eligibleCourseGroups:(row.organization_eligible_courses||[]).map(item=>item.course_group).filter(Boolean),eligibleSpecializations:(row.organization_eligible_specializations||[]).map(item=>item.specialization),scholarNumbers:studentRows.map(item=>item.scholar_number),studentCount:studentRows.length,tally:{PG:studentRows.filter(item=>item.courses?.level==='PG').length,UG:studentRows.filter(item=>item.courses?.level==='UG').length},passedStudentCount:uniqueStudents.size,joinedStudentCount:[...uniqueStudents.values()].filter(item=>item.joined).length,highestOfferCtc:pricedOffers.length?Math.max(...pricedOffers):null};
+  const packageValues=[row.highest_package_lpa,...offerRows.map(offer=>offer.ctc_lpa),...driveRows.map(drive=>drive.package_lpa)].map(value=>value==null?NaN:Number(value)).filter(Number.isFinite);
+  return {...row,eligibleBatches:(row.organization_eligible_batches||[]).map(item=>item.batch).sort((a,b)=>a-b),eligibleCourses:(row.organization_eligible_courses||[]).map(item=>item.course_group?`${item.course_group} (all)`:item.courses?.name).filter(Boolean),eligibleCourseIds:(row.organization_eligible_courses||[]).map(item=>item.course_id).filter(Boolean),eligibleCourseGroups:(row.organization_eligible_courses||[]).map(item=>item.course_group).filter(Boolean),eligibleSpecializations:(row.organization_eligible_specializations||[]).map(item=>item.specialization),scholarNumbers:studentRows.map(item=>item.scholar_number),studentCount:studentRows.length,tally:{PG:studentRows.filter(item=>item.courses?.level==='PG').length,UG:studentRows.filter(item=>item.courses?.level==='UG').length},passedStudentCount:uniqueStudents.size,joinedStudentCount:[...uniqueStudents.values()].filter(item=>item.joined).length,highestOfferCtc:packageValues.length?Math.max(...packageValues):null};
 }
 async function resolveStudents(numbers){
   if(!numbers.length)return {ids:[],unknown:[]};
@@ -54,6 +54,11 @@ async function loadOrganizationOffers(organizationId){
   }
   return {data:rows,error:null};
 }
+async function loadOrganizationDrives(organizationId){
+  const rows=[];
+  for(let from=0;;from+=1000){let query=supabase.from('campus_drives').select('organization_id,package_lpa').order('id').range(from,from+999);if(organizationId)query=query.eq('organization_id',organizationId);const {data,error}=await query;if(error)return {data:null,error};rows.push(...(data||[]));if(!data||data.length<1000)break;}
+  return {data:rows,error:null};
+}
 
 organizations.get('/options',write,async(req,res,next)=>{
   if(!configured)return unavailable(res);
@@ -69,28 +74,33 @@ organizations.get('/options',write,async(req,res,next)=>{
 
 organizations.get('/',read,async(req,res,next)=>{
   if(!configured)return unavailable(res);
-  const [{data,error},offerResult]=await Promise.all([
+  const [{data,error},offerResult,driveResult]=await Promise.all([
     supabase.from('organizations').select(selection).is('archived_at',null).order('name').limit(1000),
     loadOrganizationOffers(),
+    loadOrganizationDrives(),
   ]);
   if(error)return next(fail('Could not load organizations.'));
   if(offerResult.error)return next(fail('Could not load organization offer summaries.'));
+  if(driveResult.error)return next(fail('Could not load organization drive packages.'));
   const offersByOrg=new Map();for(const offer of offerResult.data||[]){const rows=offersByOrg.get(offer.organization_id)||[];rows.push(offer);offersByOrg.set(offer.organization_id,rows);}
-  res.json({data:(data||[]).map(row=>shape(row,offersByOrg.get(row.id)||[]))});
+  const drivesByOrg=new Map();for(const drive of driveResult.data||[]){const rows=drivesByOrg.get(drive.organization_id)||[];rows.push(drive);drivesByOrg.set(drive.organization_id,rows);}
+  res.json({data:(data||[]).map(row=>shape(row,offersByOrg.get(row.id)||[],drivesByOrg.get(row.id)||[]))});
 });
 
 organizations.get('/:id',read,async(req,res,next)=>{
   if(!configured)return unavailable(res);
   const id=z.uuid().safeParse(req.params.id);
   if(!id.success)return res.status(400).json({error:{code:'INVALID_ID',message:'Organization ID is invalid.'}});
-  const [{data,error},offerResult]=await Promise.all([
+  const [{data,error},offerResult,driveResult]=await Promise.all([
     supabase.from('organizations').select(selection).eq('id',id.data).is('archived_at',null).maybeSingle(),
     loadOrganizationOffers(id.data),
+    loadOrganizationDrives(id.data),
   ]);
   if(error)return next(fail('Could not load organization details.'));
   if(offerResult.error)return next(fail('Could not load organization offer summaries.'));
+  if(driveResult.error)return next(fail('Could not load organization drive packages.'));
   if(!data)return res.status(404).json({error:{code:'NOT_FOUND',message:'Organization not found.'}});
-  res.json({data:shape(data,offerResult.data||[])});
+  res.json({data:shape(data,offerResult.data||[],driveResult.data||[])});
 });
 
 async function save(req,res,next,id=null){
@@ -116,6 +126,24 @@ async function save(req,res,next,id=null){
 }
 organizations.post('/',write,(req,res,next)=>save(req,res,next));
 organizations.patch('/:id',write,(req,res,next)=>{const id=z.uuid().safeParse(req.params.id);if(!id.success)return res.status(400).json({error:{code:'INVALID_ID',message:'Organization ID is invalid.'}});return save(req,res,next,id.data);});
+
+organizations.delete('/:id',requireAdmin,async(req,res,next)=>{
+  if(!configured)return unavailable(res);
+  const id=z.uuid().safeParse(req.params.id);
+  if(!id.success)return res.status(422).json({error:{code:'INVALID_ID',message:'Organization ID is invalid.'}});
+  const {data,error}=await supabase.rpc('delete_organization_cascade',{p_organization_id:id.data,p_actor_id:req.user.id});
+  if(error){
+    if(error.code==='PGRST202'||error.code==='42883')return res.status(503).json({error:{code:'ORGANIZATION_DELETE_MIGRATION_REQUIRED',message:'Apply migration 018_organization_delete.sql before deleting organizations.'}});
+    if(error.code==='P0002')return res.status(404).json({error:{code:'NOT_FOUND',message:'Organization not found.'}});
+    return next(Object.assign(new Error('Could not delete the organization and its linked recruitment records.'),{status:400,code:'ORGANIZATION_DELETE_FAILED'}));
+  }
+  let fileCleanupWarning=false;
+  if(data?.jd_file_paths?.length){
+    const {error:storageError}=await supabase.storage.from('campus-drive-documents').remove(data.jd_file_paths);
+    fileCleanupWarning=Boolean(storageError);
+  }
+  res.json({data:{id:data.id,name:data.name,deleted_drives:data.deleted_drives||0,deleted_offers:data.deleted_offers||0,file_cleanup_warning:fileCleanupWarning}});
+});
 
 organizations.post('/import',requireAdmin,async(req,res,next)=>{
   if(!configured)return unavailable(res);

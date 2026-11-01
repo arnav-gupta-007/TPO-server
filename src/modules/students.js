@@ -57,10 +57,13 @@ students.get('/', requirePermission('students:read'), async (req, res) => {
 students.get('/:id',requirePermission('students:read'),async(req,res,next)=>{
   const parsed=z.uuid().safeParse(req.params.id);
   if(!parsed.success)return res.status(400).json({error:{code:'INVALID_ID',message:'Student ID is invalid.'}});
-  const {data,error}=await supabase.from('students').select('*,courses(id,name),offers(id,organization_id,role,ctc_lpa,offered_on,status,organizations(name))').eq('id',parsed.data).is('archived_at',null).maybeSingle();
-  if(error)return next(Object.assign(new Error('Student detail query failed'),{status:400,code:'QUERY_FAILED'}));
+  const [{data,error},{data:driveRegistrations,error:driveError}]=await Promise.all([
+    supabase.from('students').select('*,courses(id,name,level),offers(id,organization_id,drive_id,role,ctc_lpa,offered_on,status,organizations(name))').eq('id',parsed.data).is('archived_at',null).maybeSingle(),
+    supabase.from('drive_registrations').select('id,drive_id,registration_status,registered_at,attendance_status,selection_status,campus_drives(id,title,role,drive_date,organizations(name))').eq('student_id',parsed.data).order('registered_at',{ascending:false}),
+  ]);
+  if(error||driveError)return next(Object.assign(new Error('Student detail query failed'),{status:400,code:'QUERY_FAILED'}));
   if(!data)return res.status(404).json({error:{code:'NOT_FOUND',message:'Student record was not found.'}});
-  res.json({data});
+  res.json({data:{...data,drive_registrations:driveRegistrations||[]}});
 });
 
 students.post('/', requirePermission('students:write'), async (req,res,next) => {
@@ -80,6 +83,19 @@ students.patch('/archive',requirePermission('students:write'),async(req,res,next
   if(error)return next(Object.assign(new Error('Student archive failed'),{status:400,code:'ARCHIVE_FAILED'}));
   await supabase.from('audit_logs').insert({actor_id:req.user.id,action:'student.archived.bulk',entity_type:'student',metadata:{ids:(data||[]).map(x=>x.id)}});
   res.json({data:{archived:(data||[]).length,ids:(data||[]).map(x=>x.id)}});
+});
+
+students.delete('/:id',requireAdmin,async(req,res,next)=>{
+  if(!configured)return res.status(503).json({error:{code:'SERVICE_NOT_CONFIGURED',message:'Database connection is not configured.'}});
+  const id=z.uuid().safeParse(req.params.id);
+  if(!id.success)return res.status(422).json({error:{code:'INVALID_ID',message:'Student ID is invalid.'}});
+  const {data,error}=await supabase.rpc('delete_student_cascade',{p_student_id:id.data,p_actor_id:req.user.id});
+  if(error){
+    if(error.code==='PGRST202'||error.code==='42883')return res.status(503).json({error:{code:'STUDENT_DELETE_MIGRATION_REQUIRED',message:'Apply migration 019_student_delete.sql before deleting students.'}});
+    if(error.code==='P0002')return res.status(404).json({error:{code:'NOT_FOUND',message:'Student record was not found.'}});
+    return next(Object.assign(new Error('Could not delete the student and linked records.'),{status:400,code:'STUDENT_DELETE_FAILED'}));
+  }
+  res.json({data});
 });
 
 students.post('/import',requireAdmin,async(req,res,next)=>{

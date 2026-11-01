@@ -14,8 +14,8 @@ organizationParticipation.get('/summary',read,async(req,res,next)=>{
   try{
     const [organizations,drives,registrations,offers,processes,courses]=await Promise.all([
       fetchAll('organizations','id,name,placement_type,status',q=>q.is('archived_at',null)),
-      fetchAll('campus_drives','id,organization_id,title,status'),
-      fetchAll('drive_registrations','id,drive_id,student_id,registration_status,attendance_status,selection_status,students(id,full_name,scholar_number,batch,course_id,courses(name,level)),campus_drives(id,organization_id,title,status)'),
+      fetchAll('campus_drives','id,organization_id,title'),
+      fetchAll('drive_registrations','id,drive_id,student_id,registration_status,attendance_status,selection_status,students(id,full_name,scholar_number,batch,course_id,courses(name,level)),campus_drives(id,organization_id,title)'),
       fetchAll('offers','id,organization_id,student_id,joining_status,students(batch)'),
       fetchAll('recruitment_processes','id,organization_id,status'),
       fetchAll('courses','id,name,level,school',q=>q.eq('active',true)),

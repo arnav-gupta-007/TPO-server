@@ -58,3 +58,16 @@ courses.patch('/:id',requireAdmin,async(req,res,next)=>{
   await supabase.from('audit_logs').insert({actor_id:req.user.id,action:'course.updated',entity_type:'course',entity_id:data.id,metadata:{name:data.name,level:data.level,active:data.active}});
   res.json({data});
 });
+
+courses.delete('/:id',requireAdmin,async(req,res,next)=>{
+  if(!configured)return unavailable(res);
+  const id=z.uuid().safeParse(req.params.id);
+  if(!id.success)return res.status(422).json({error:{code:'VALIDATION_ERROR',message:'Invalid course ID.'}});
+  const {data,error}=await supabase.rpc('delete_course_cascade',{p_course_id:id.data,p_actor_id:req.user.id});
+  if(error){
+    if(error.code==='PGRST202'||error.code==='42883')return res.status(503).json({error:{code:'COURSE_DELETE_MIGRATION_REQUIRED',message:'Apply migration 017_course_delete.sql before deleting courses.'}});
+    if(error.code==='P0002')return res.status(404).json({error:{code:'NOT_FOUND',message:'Course not found.'}});
+    return next(Object.assign(new Error('Could not delete the course and its linked records.'),{status:400,code:'COURSE_DELETE_FAILED'}));
+  }
+  res.json({data});
+});

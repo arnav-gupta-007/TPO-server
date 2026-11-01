@@ -2,6 +2,7 @@ import { Router } from 'express';
 import { z } from 'zod';
 import { supabase, configured } from '../config/supabase.js';
 import { requirePermission } from '../middleware/auth.js';
+import { withDerivedDriveStatuses } from './drive-status.js';
 
 export const recruitment = Router();
 const canRead = requirePermission('recruitment:read');
@@ -223,6 +224,15 @@ recruitment.put('/drives/:driveId/eligibility',canManageDrives,async(req,res,nex
   }catch(e){next(e);}
 });
 
+recruitment.delete('/drives/:driveId/eligibility',canManageDrives,async(req,res,next)=>{
+  if(configuredOr503(req,res))return;
+  const id=driveIdSchema.safeParse(req.params.driveId);
+  if(!id.success)return res.status(422).json({error:{code:'INVALID_ID',message:'Drive ID is invalid.'}});
+  const {data,error}=await supabase.rpc('skip_drive_setup_step',{p_drive_id:id.data,p_step:'eligibility',p_actor_id:req.user.id});
+  if(error){if(error.code==='P0002')return res.status(404).json({error:{code:'NOT_FOUND',message:'Campus drive not found.'}});if(error.code==='PGRST202'||error.code==='42883')return res.status(503).json({error:{code:'DRIVE_SETUP_SKIP_MIGRATION_REQUIRED',message:'Apply migration 020_skip_drive_setup_step.sql before skipping drive setup steps.'}});return next(fail('Could not clear the drive eligibility data','ELIGIBILITY_CLEAR_FAILED'));}
+  res.json({data});
+});
+
 recruitment.get('/options',canRead,async(req,res,next)=>{
   if(configuredOr503(req,res))return;
   const [organizations,initialStudents]=await Promise.all([
@@ -242,7 +252,17 @@ recruitment.get('/',canRead,async(req,res,next)=>{
   if(configuredOr503(req,res))return;
   const {data,error}=await supabase.from('recruitment_processes').select('id,name,status,created_at,organization_id,organizations(id,name),recruitment_rounds(id,name,round_order,round_type,scheduled_at,recruitment_progress(id,status,student_id))').order('created_at',{ascending:false}).limit(200);
   if(error)return next(fail('Could not load recruitment processes'));
-  const rows=(data||[]).map(process=>({...process,recruitment_rounds:[...(process.recruitment_rounds||[])].sort((a,b)=>a.round_order-b.round_order).map(round=>({...round,counts:(round.recruitment_progress||[]).reduce((acc,row)=>({...acc,[row.status]:(acc[row.status]||0)+1}),{})}))}));
+  const processIds=(data||[]).map(process=>process.id);
+  let driveStatusByProcess=new Map();
+  if(processIds.length){
+    const {data:drives,error:driveError}=await supabase.from('campus_drives').select('id,process_id,drive_date,drive_registrations(id,attendance_status)').in('process_id',processIds);
+    if(driveError)return next(fail('Could not load derived drive statuses'));
+    try{
+      const derivedDrives=await withDerivedDriveStatuses(drives||[]);
+      driveStatusByProcess=new Map(derivedDrives.map(drive=>[drive.process_id,drive.status]));
+    }catch(statusError){return next(statusError);}
+  }
+  const rows=(data||[]).map(process=>({...process,drive_status:driveStatusByProcess.get(process.id)||null,recruitment_rounds:[...(process.recruitment_rounds||[])].sort((a,b)=>a.round_order-b.round_order).map(round=>({...round,counts:(round.recruitment_progress||[]).reduce((acc,row)=>({...acc,[row.status]:(acc[row.status]||0)+1}),{})}))}));
   res.json({data:rows});
 });
 
@@ -278,6 +298,15 @@ recruitment.post('/:id/rounds',canWrite,async(req,res,next)=>{
   res.status(201).json({data:{...data,counts:{}}});
 });
 
+recruitment.delete('/:id/rounds',canWrite,async(req,res,next)=>{
+  if(configuredOr503(req,res))return;
+  const id=z.uuid().safeParse(req.params.id);
+  if(!id.success)return res.status(422).json({error:{code:'INVALID_ID',message:'Recruitment process ID is invalid.'}});
+  const {data,error}=await supabase.rpc('skip_drive_setup_step',{p_process_id:id.data,p_step:'rounds',p_actor_id:req.user.id});
+  if(error){if(error.code==='P0002')return res.status(404).json({error:{code:'NOT_FOUND',message:'Recruitment process not found.'}});if(error.code==='PGRST202'||error.code==='42883')return res.status(503).json({error:{code:'DRIVE_SETUP_SKIP_MIGRATION_REQUIRED',message:'Apply migration 020_skip_drive_setup_step.sql before skipping drive setup steps.'}});return next(fail('Could not clear the recruitment rounds','ROUND_CLEAR_FAILED'));}
+  res.json({data});
+});
+
 recruitment.patch('/rounds/:roundId',canWrite,async(req,res,next)=>{
   if(configuredOr503(req,res))return;
   const id=z.uuid().safeParse(req.params.roundId),body=roundPatchSchema.safeParse(req.body);
@@ -285,6 +314,16 @@ recruitment.patch('/rounds/:roundId',canWrite,async(req,res,next)=>{
   const {data,error}=await supabase.from('recruitment_rounds').update(body.data).eq('id',id.data).select().maybeSingle();
   if(error)return next(fail('Could not update interview round','UPDATE_FAILED'));
   if(!data)return res.status(404).json({error:{code:'NOT_FOUND',message:'Interview round not found.'}});
+  try{await syncDriveOffersForProcess(data.process_id,req.user.id);}catch(syncError){return next(syncError);}
+  res.json({data});
+});
+
+recruitment.delete('/rounds/:roundId',canWrite,async(req,res,next)=>{
+  if(configuredOr503(req,res))return;
+  const id=z.uuid().safeParse(req.params.roundId);
+  if(!id.success)return res.status(422).json({error:{code:'INVALID_ID',message:'Interview round ID is invalid.'}});
+  const {data,error}=await supabase.rpc('delete_recruitment_round',{p_round_id:id.data,p_actor_id:req.user.id});
+  if(error){if(error.code==='P0002')return res.status(404).json({error:{code:'NOT_FOUND',message:'Interview round not found.'}});if(error.code==='PGRST202'||error.code==='42883')return res.status(503).json({error:{code:'ROUND_DELETE_MIGRATION_REQUIRED',message:'Apply migration 021_recruitment_round_delete.sql before deleting a round.'}});return next(fail('Could not delete the recruitment round','ROUND_DELETE_FAILED'));}
   try{await syncDriveOffersForProcess(data.process_id,req.user.id);}catch(syncError){return next(syncError);}
   res.json({data});
 });

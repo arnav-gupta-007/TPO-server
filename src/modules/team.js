@@ -6,6 +6,7 @@ import { requireAdmin } from '../middleware/auth.js';
 export const team=Router();
 const permissionCatalog=['students:read','students:write','organizations:read','organizations:write','offers:read','offers:write','drives:read','drives:write','recruitment:read','recruitment:write','analytics:read','settings:read'];
 const roles=['admin','staff','viewer'];
+const permissionsForRole=(role,permissions)=>[...new Set(role==='admin'?[]:role==='viewer'?permissions.filter(permission=>permission.endsWith(':read')):permissions)];
 const unavailable=res=>res.status(503).json({error:{code:'SERVICE_NOT_CONFIGURED',message:'Database connection is not configured.'}});
 
 team.get('/',requireAdmin,async(req,res,next)=>{
@@ -30,7 +31,7 @@ team.post('/',requireAdmin,async(req,res,next)=>{
   if(!configured)return unavailable(res);
   const body=z.object({full_name:z.string().trim().min(2).max(160),email:z.email().trim().toLowerCase(),password:z.string().min(8).max(256),role:z.enum(roles),permissions:z.array(z.enum(permissionCatalog)).max(permissionCatalog.length).default([])}).safeParse(req.body);
   if(!body.success)return res.status(422).json({error:{code:'VALIDATION_ERROR',message:body.error.issues[0]?.message||'Enter valid staff details.'}});
-  const permissions=[...new Set(body.data.role==='admin'?[]:body.data.permissions)];
+  const permissions=permissionsForRole(body.data.role,body.data.permissions);
   try{
     const {data:created,error:createError}=await supabase.auth.admin.createUser({email:body.data.email,password:body.data.password,email_confirm:true,user_metadata:{full_name:body.data.full_name}});
     if(createError){const conflict=/already|registered|exists/i.test(createError.message||'');return res.status(conflict?409:400).json({error:{code:conflict?'EMAIL_ALREADY_EXISTS':'TEAM_CREATE_FAILED',message:conflict?'An account with this email already exists.':createError.message||'Could not create this account.'}});}
@@ -46,7 +47,7 @@ team.put('/:profileId/access',requireAdmin,async(req,res,next)=>{
   const id=z.uuid().safeParse(req.params.profileId),body=z.object({role:z.enum(roles),permissions:z.array(z.enum(permissionCatalog)).max(permissionCatalog.length)}).safeParse(req.body);
   if(!id.success||!body.success)return res.status(422).json({error:{code:'VALIDATION_ERROR',message:'Choose a valid role and permissions.'}});
   if(id.data===req.user.id)return res.status(403).json({error:{code:'SELF_ACCESS_CHANGE',message:'You cannot change your own role or permissions here.'}});
-  const permissions=[...new Set(body.data.role==='admin'?[]:body.data.permissions)];
+  const permissions=permissionsForRole(body.data.role,body.data.permissions);
   const {data,error}=await supabase.from('profiles').update({role:body.data.role,permissions}).eq('id',id.data).select('id,full_name,role,permissions,active,created_at').maybeSingle();
   if(error)return next(Object.assign(new Error('Could not update staff access.'),{status:400,code:'TEAM_UPDATE_FAILED'}));
   if(!data)return res.status(404).json({error:{code:'NOT_FOUND',message:'Staff profile was not found.'}});
