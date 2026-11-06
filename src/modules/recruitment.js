@@ -7,6 +7,12 @@ import { withDerivedDriveStatuses } from './drive-status.js';
 export const recruitment = Router();
 const canRead = requirePermission('recruitment:read');
 const canWrite = requirePermission('recruitment:write');
+const canEditAttendance = (req,res,next) =>
+  req.user?.role === 'admin' ||
+  req.user?.permissions?.includes('recruitment:write') ||
+  req.user?.permissions?.includes('recruitment:attendance')
+    ? next()
+    : res.status(403).json({error:{code:'FORBIDDEN',message:'You do not have permission to edit drive attendance.'}});
 const canManageDrives = requirePermission('drives:write');
 const processSchema = z.object({ organization_id: z.uuid(), name: z.string().trim().min(2).max(160), status: z.enum(['planning','active','completed','cancelled']).default('planning') });
 const roundSchema = z.object({ name: z.string().trim().min(2).max(120), round_type: z.enum(['aptitude','technical','hr','group_discussion','other']).default('other'), scheduled_at: z.iso.datetime().nullable().optional() });
@@ -356,6 +362,22 @@ recruitment.get('/rounds/:roundId/students',canRead,async(req,res,next)=>{
   const search=String(req.query.search||'').trim().toLowerCase();
   const rows=(students.data||[]).filter(student=>!search||`${student.full_name} ${student.scholar_number} ${student.email||''}`.toLowerCase().includes(search)).map(student=>({ ...student, progress:byStudent.get(student.id)||null }));
   res.json({data:{items:rows,total:rows.length,counts:rows.reduce((acc,row)=>{const key=row.progress?.status||'not_started';acc[key]=(acc[key]||0)+1;return acc;},{})}});
+});
+
+recruitment.put('/rounds/:roundId/students/:studentId/attendance',canEditAttendance,async(req,res,next)=>{
+  if(configuredOr503(req,res))return;
+  const roundId=z.uuid().safeParse(req.params.roundId),studentId=z.uuid().safeParse(req.params.studentId),body=z.object({attendance_status:z.enum(['pending','present','absent','excused'])}).strict().safeParse(req.body);
+  if(!roundId.success||!studentId.success||!body.success)return res.status(422).json({error:{code:'VALIDATION_ERROR',message:'Choose a valid attendance status.'}});
+  const {data:round,error:roundError}=await supabase.from('recruitment_rounds').select('id').eq('id',roundId.data).maybeSingle();
+  if(roundError)return next(fail('Could not load this recruitment round'));
+  if(!round)return res.status(404).json({error:{code:'NOT_FOUND',message:'Recruitment round was not found.'}});
+  const {data:prior,error:priorError}=await supabase.from('recruitment_progress').select('id,attendance_status,result_status').eq('round_id',roundId.data).eq('student_id',studentId.data).maybeSingle();
+  if(priorError)return next(fail('Could not load the current attendance record'));
+  if(body.data.attendance_status==='absent'&&prior?.result_status&&prior.result_status!=='pending')return res.status(409).json({error:{code:'ROUND_RESULT_EXISTS',message:'A round result already exists. Ask a recruitment manager to update the result before marking this student absent.'}});
+  const {data,error}=await supabase.from('recruitment_progress').upsert({round_id:roundId.data,student_id:studentId.data,attendance_status:body.data.attendance_status,attendance_marked_by:req.user.id,attendance_marked_at:new Date().toISOString(),updated_by:req.user.id},{onConflict:'round_id,student_id'}).select().single();
+  if(error)return next(fail('Could not save attendance','UPDATE_FAILED'));
+  await supabase.from('audit_logs').insert({actor_id:req.user.id,action:'recruitment.attendance_updated',entity_type:'recruitment_progress',entity_id:data.id,metadata:{round_id:roundId.data,student_id:studentId.data,previous:prior?.attendance_status||'pending',next:body.data.attendance_status}});
+  res.json({data});
 });
 
 recruitment.put('/rounds/:roundId/students/:studentId',canWrite,async(req,res,next)=>{

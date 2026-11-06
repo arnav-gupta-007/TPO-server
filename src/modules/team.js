@@ -4,9 +4,9 @@ import { supabase, configured } from '../config/supabase.js';
 import { requireAdmin } from '../middleware/auth.js';
 
 export const team=Router();
-const permissionCatalog=['students:read','students:write','organizations:read','organizations:write','offers:read','offers:write','drives:read','drives:write','recruitment:read','recruitment:write','analytics:read','settings:read'];
+const permissionCatalog=['students:read','students:write','organizations:read','organizations:write','offers:read','offers:write','drives:read','drives:write','recruitment:read','recruitment:write','recruitment:attendance','analytics:read','settings:read'];
 const roles=['admin','staff','viewer'];
-const permissionsForRole=(role,permissions)=>[...new Set(role==='admin'?[]:role==='viewer'?permissions.filter(permission=>permission.endsWith(':read')):permissions)];
+const permissionsForRole=(role,permissions)=>[...new Set(role==='admin'?[]:role==='viewer'?permissions.filter(permission=>permission.endsWith(':read')):permissions.includes('recruitment:attendance')?[...permissions,'recruitment:read']:permissions)];
 const unavailable=res=>res.status(503).json({error:{code:'SERVICE_NOT_CONFIGURED',message:'Database connection is not configured.'}});
 
 team.get('/',requireAdmin,async(req,res,next)=>{

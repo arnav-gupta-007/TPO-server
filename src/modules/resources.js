@@ -247,7 +247,7 @@ resources.get(
     const [courses, students] = await Promise.all([
       supabase
         .from("courses")
-        .select("id,name,code,level")
+        .select("id,name,code,level,school,specializations")
         .eq("active", true)
         .order("level")
         .order("name"),
